@@ -68,3 +68,13 @@ twinui.dll {FA8E21F1-3300-486B-A97D-06577327A97C} 2 CSwitchModeView::UpdatePearl
 twinui.dll {FA8E21F1-3300-486B-A97D-06577327A97C} 2 CSwitchList::_PositionWindow 1C1B54
 twinui.dll {FA8E21F1-3300-486B-A97D-06577327A97C} 2 CSwitchList::IsTaskbarVisible 48AAE0
 twinui.dll {FA8E21F1-3300-486B-A97D-06577327A97C} 2 CLauncherSwitchListItem::SetDesktopPearlProperties 493750
+twinui.dll {FA8E21F1-3300-486B-A97D-06577327A97C} 2 CPressAndHoldGestureProvider::_SendChangeEditModeEvent 4DA586
+twinui.dll {FA8E21F1-3300-486B-A97D-06577327A97C} 2 CTileSelectionBehavior::GestureDetected 180BA0
+twinui.dll {FA8E21F1-3300-486B-A97D-06577327A97C} 2 CTileSelectionBehavior::_OnKeyboardEvent 20D2D6
+twinui.dll {FA8E21F1-3300-486B-A97D-06577327A97C} 2 CTileSelectionBehavior::_ChangeSelection 3C2DE8
+twinui.dll {FA8E21F1-3300-486B-A97D-06577327A97C} 2 CTileSelectionBehavior::_FireContextMenuEvent 3C2E96
+twinui.dll {FA8E21F1-3300-486B-A97D-06577327A97C} 2 CTileView::_ChangeSelectionState 54936
+twinui.dll {FA8E21F1-3300-486B-A97D-06577327A97C} 2 CTileView::_ShowCommandBarForSelectedItems 38BC42
+twinui.dll {FA8E21F1-3300-486B-A97D-06577327A97C} 2 CTileView::_OnInvokeCommandBar 38B037
+twinui.dll {FA8E21F1-3300-486B-A97D-06577327A97C} 2 CTileView::InvokeContextMenuAsync 38752B
+twinui.dll {FA8E21F1-3300-486B-A97D-06577327A97C} 2 ChangeEditModeEventType 506138

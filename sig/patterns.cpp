@@ -125,6 +125,18 @@ RT_MAP_TARGET(kView_TickleTile, "CTileView::TickleTile", L"twinui.dll");
 RT_MAP_TARGET(kTickle_IsAnimatableTile, "CTickle::_IsAnimatableTile", L"twinui.dll");
 RT_MAP_TARGET(kProv_SetResourceSelectors, "CLiveTileDataProvider::SetResourceSelectors",
               L"twinui.dll");
+// rt touch on tiles: no edit mode / app bar when the menu is on
+RT_MAP_TARGET(kPressHold_SendChangeEditMode, "CPressAndHoldGestureProvider::_SendChangeEditModeEvent",
+              L"twinui.dll");
+RT_MAP_TARGET(kTileSel_GestureDetected, "CTileSelectionBehavior::GestureDetected", L"twinui.dll");
+RT_MAP_TARGET(kTileSel_OnKeyboardEvent, "CTileSelectionBehavior::_OnKeyboardEvent", L"twinui.dll");
+RT_MAP_TARGET(kTileSel_ChangeSelection, "CTileSelectionBehavior::_ChangeSelection", L"twinui.dll");
+RT_MAP_TARGET(kTileSel_FireContextMenuEvent, "CTileSelectionBehavior::_FireContextMenuEvent", L"twinui.dll");
+RT_MAP_TARGET(kTileView_ChangeSelectionState, "CTileView::_ChangeSelectionState", L"twinui.dll");
+RT_MAP_TARGET(kTileView_ShowCommandBar, "CTileView::_ShowCommandBarForSelectedItems", L"twinui.dll");
+RT_MAP_TARGET(kTileView_OnInvokeCommandBar, "CTileView::_OnInvokeCommandBar", L"twinui.dll");
+RT_MAP_TARGET(kTileView_InvokeContextMenuAsync, "CTileView::InvokeContextMenuAsync", L"twinui.dll");
+RT_MAP_TARGET(kChangeEditModeEventType, "ChangeEditModeEventType", L"twinui.dll");  // data
 
 static const NamedTarget g_all[] = {
     {&kShowNotification, "notify"},
@@ -167,6 +179,15 @@ static const NamedTarget g_all[] = {
     {&kPearl_IsMenuMessage, "startmenu"},
     {&kFeatures_IsFeatureEnabled, "startmenu"},
     {&kDesktopHost_SetFocusToStartButton, "startmenu"},
+    {&kPressHold_SendChangeEditMode, "tileinput"},
+    {&kTileSel_GestureDetected, "tileinput"},
+    {&kTileSel_OnKeyboardEvent, "tileinput"},
+    {&kTileSel_ChangeSelection, "tileinput"},
+    {&kTileSel_FireContextMenuEvent, "tileinput"},
+    {&kTileView_ChangeSelectionState, "tileinput"},
+    {&kTileView_ShowCommandBar, "tileinput"},
+    {&kTileView_OnInvokeCommandBar, "tileinput"},
+    {&kTileView_InvokeContextMenuAsync, "tileinput"},
     {&kDesktopHost_Create, "search"},
     {&kDesktopHost_InitializeSearchPane, "search"},
     {&kDesktopHost_AcquireSearchServices, "search"},

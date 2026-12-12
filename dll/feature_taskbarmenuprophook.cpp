@@ -140,7 +140,6 @@ INT_PTR CALLBACK StartMenuPageProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lP
 }
 
 // navigation tab: start screen group grayed out + desktop at sign in forced, page found by shape
-// just like rtu3
 const wchar_t kNavPageProp[] = L"RTShell.NavPage";
 
 struct PageKid

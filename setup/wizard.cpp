@@ -247,10 +247,10 @@ void BuildStep()
     case STEP_WELCOME:
         Add(L"STATIC",
             L"This installer will install RTShell, a port of Windows RT Update 3 (KB3033055) for "
-            L"regular 64/32-bit Windows 8.1 and Server 2012 R2.\r\n\r\n"
+            L"regular 64/32-bit Windows 8.1.\r\n\r\n"
             L"It installs a proper Start Menu, new rounded user profile pictures (if you select "
             L"that feature) and many more!\r\n\r\n"
-            L"To create an RTShell install package, you'll need:\r\n"
+            L"To use this installer, you'll need:\r\n"
             L"    \x2022  a Windows 10 build 9785 ISO (for the start menu search pane)\r\n"
             L"    \x2022  KB3033055 msu Update package for Windows RT\r\n\r\n"
             L"RTShell is provided \"as is\", without any warranty.\r\n\r\n"

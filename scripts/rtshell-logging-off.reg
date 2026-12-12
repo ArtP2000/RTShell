@@ -1,0 +1,5 @@
+Windows Registry Editor Version 5.00
+
+; rtshell logs off, restart windows after
+[HKEY_LOCAL_MACHINE\SOFTWARE\RTShell]
+"Logging"=dword:00000000

@@ -68,4 +68,12 @@ bool TwinUiVersionSupported(std::wstring* versionOut = nullptr);
 std::wstring CurrentProcessName();
 bool IsProcessElevated();
 bool EnableDebugPrivilege();
+
+// trustedinstaller owned system files (PolicyDefinitions). backup keeps the old file + its sddl,
+// or a .new marker if there was nothing there
+bool ReplaceProtectedFile(const std::wstring& dst, const std::wstring& src, const std::wstring& backup);
+// puts back everything under backupRoot (mirrors targetRoot) and deletes the backup
+int RestoreProtectedFiles(const std::wstring& backupRoot, const std::wstring& targetRoot);
+std::wstring PolicyBackupDir();  // %ProgramData%\RTShell\backup\PolicyDefinitions
+std::wstring PolicyDefinitionsDir();  // %SystemRoot%\PolicyDefinitions
 }  // namespace rt

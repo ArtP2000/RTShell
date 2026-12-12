@@ -47,6 +47,11 @@ const std::vector<AssetSpec>& Assets()
         // theme names, must sit in assets\<lang>\ next to the msstyles
         {L"assets\\{lang}\\aero.msstyles.mui", nullptr, L"aero.msstyles.mui", false,
          L"Inactive Start-menu visual style strings (aero.msstyles.mui)", true},
+        // rtu3 gpedit templates for the menu
+        {L"assets\\policy\\startmenu.admx", nullptr, L"!startmenu.admx", false,
+         L"RT Start menu Group Policy template (startmenu.admx)"},
+        {L"assets\\policy\\{lang}\\startmenu.adml", nullptr, L"startmenu.adml", false,
+         L"RT Start menu Group Policy strings (startmenu.adml)", true},
     };
     return a;
 }
@@ -490,6 +495,154 @@ static void InstallLanguageAssets(const std::wstring& payloadRoot, const std::ws
     }
 }
 
+// rtu3 startmenu.admx uses a few "8.1 Update2" supportedOn ids x64s windows.admx might not have,
+// so they get defined in our own namespace or gpedit throws errors
+struct SupportedU2
+{
+    const char* id;
+    const char* text;
+};
+const SupportedU2 kSupportedU2[] = {
+    {"SUPPORTED_Windows7To2kAndWindows8_1Update2", "Windows 2000 to Windows 7, and Windows 8.1 Update 3"},
+    {"SUPPORTED_Windows7ToVistaAndWindows8_1Update2", "Windows Vista to Windows 7, and Windows 8.1 Update 3"},
+    {"SUPPORTED_Windows7ToXPAndWindows8_1Update2", "Windows XP to Windows 7, and Windows 8.1 Update 3"},
+    {"SUPPORTED_Windows_6_3_Update2", "At least Windows 8.1 Update 3"},
+};
+
+static bool ReadBytes(const std::wstring& path, std::string* out)
+{
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;
+    const DWORD size = GetFileSize(f, nullptr);
+    out->resize(size);
+    DWORD rd = 0;
+    const bool ok = size != INVALID_FILE_SIZE && (!size || ReadFile(f, &(*out)[0], size, &rd, nullptr)) && rd == size;
+    CloseHandle(f);
+    return ok;
+}
+
+static bool WriteBytes(const std::wstring& path, const std::string& data)
+{
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;
+    DWORD wr = 0;
+    const bool ok = WriteFile(f, data.data(), (DWORD)data.size(), &wr, nullptr) && wr == data.size();
+    CloseHandle(f);
+    return ok;
+}
+
+static void PatchAdmx(const std::wstring& path)
+{
+    std::string s;
+    if (!ReadBytes(path, &s) || s.find("startmenu:SUPPORTED_") != std::string::npos)
+        return;
+    std::string defs = "  <supportedOn>\r\n    <definitions>\r\n";
+    for (const auto& u : kSupportedU2)
+    {
+        const std::string from = std::string("windows:") + u.id, to = std::string("startmenu:") + u.id;
+        for (size_t p; (p = s.find(from)) != std::string::npos;)
+            s.replace(p, from.size(), to);
+        defs += std::string("      <definition name=\"") + u.id + "\" displayName=\"$(string." + u.id + ")\" />\r\n";
+    }
+    defs += "    </definitions>\r\n  </supportedOn>\r\n";
+    const size_t res = s.find("<resources");
+    const size_t end = res == std::string::npos ? res : s.find("/>", res);
+    if (end == std::string::npos)
+        return;
+    const size_t eol = s.find('\n', end);
+    s.insert(eol == std::string::npos ? end + 2 : eol + 1, defs);
+    WriteBytes(path, s);
+}
+
+static void PatchAdml(const std::wstring& path)
+{
+    std::string s;
+    if (!ReadBytes(path, &s) || s.find(kSupportedU2[0].id) != std::string::npos)
+        return;
+    const size_t p = s.find("<stringTable>");
+    if (p == std::string::npos)
+        return;
+    std::string add = "\r\n";
+    for (const auto& u : kSupportedU2)
+        add += std::string("      <string id=\"") + u.id + "\">" + u.text + "</string>\r\n";
+    s.insert(p + 13, add);
+    WriteBytes(path, s);
+}
+
+// gpedit templates: startmenu.admx + adml for every language PolicyDefinitions has (ours or english,
+// the old strings wouldnt match the new admx). originals go to ProgramData\RTShell\backup
+static void InstallPolicyTemplates(const std::wstring& dir, bool on, std::wstring* log)
+{
+    const std::wstring pol = rt::PolicyDefinitionsDir(), bak = rt::PolicyBackupDir();
+    if (!on)
+    {
+        if (const int n = rt::RestoreProtectedFiles(bak, pol))
+            Appendf(log, L"  Group Policy templates: %d original file(s) restored", n);
+        return;
+    }
+    const std::wstring src = dir + L"\\assets\\policy";
+    if (!PathFileExistsW((src + L"\\startmenu.admx").c_str()))
+    {
+        Appendf(log, L"  Group Policy templates: not in this installer");
+        return;
+    }
+    PatchAdmx(src + L"\\startmenu.admx");
+    std::vector<std::wstring> ours;
+    {
+        WIN32_FIND_DATAW fd = {};
+        HANDLE f = FindFirstFileW((src + L"\\*").c_str(), &fd);
+        if (f != INVALID_HANDLE_VALUE)
+        {
+            do
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != L'.')
+                {
+                    ours.push_back(fd.cFileName);
+                    PatchAdml(src + L"\\" + fd.cFileName + L"\\startmenu.adml");
+                }
+            while (FindNextFileW(f, &fd));
+            FindClose(f);
+        }
+    }
+    if (!rt::ReplaceProtectedFile(pol + L"\\startmenu.admx", src + L"\\startmenu.admx",
+                                  bak + L"\\startmenu.admx"))
+    {
+        Appendf(log, L"  WARNING: could not replace startmenu.admx (err %lu)", GetLastError());
+        return;
+    }
+    int langs = 0;
+    WIN32_FIND_DATAW fd = {};
+    HANDLE f = FindFirstFileW((pol + L"\\*").c_str(), &fd);
+    if (f != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.')
+                continue;
+            const std::wstring lang = fd.cFileName;
+            if (!PathFileExistsW((pol + L"\\" + lang + L"\\startmenu.adml").c_str()))
+                continue;
+            std::wstring from;
+            for (const auto& o : ours)
+                if (!_wcsicmp(o.c_str(), lang.c_str()))
+                    from = src + L"\\" + o + L"\\startmenu.adml";
+            if (from.empty() || !PathFileExistsW(from.c_str()))
+                from = src + L"\\en-US\\startmenu.adml";
+            if (!PathFileExistsW(from.c_str()))
+                continue;
+            if (rt::ReplaceProtectedFile(pol + L"\\" + lang + L"\\startmenu.adml", from,
+                                         bak + L"\\" + lang + L"\\startmenu.adml"))
+                ++langs;
+            else
+                Appendf(log, L"  WARNING: could not replace %s\\startmenu.adml (err %lu)", lang.c_str(),
+                        GetLastError());
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
+    Appendf(log, L"  Group Policy templates: startmenu.admx + %d language(s)", langs);
+}
+
 bool InstallFrom(const std::wstring& payloadAssetsDir, const std::wstring& binariesDir,
                  const InstallOptions& opts, std::wstring* log)
 {
@@ -530,6 +683,9 @@ bool InstallFrom(const std::wstring& payloadAssetsDir, const std::wstring& binar
                       opts.colorSync && opts.colorSyncAccent ? 1 : 0);
     rt::RegWriteDword(HKEY_LOCAL_MACHINE, rt::kRTShellKey, L"RoundedAvatars",
                       opts.roundedAvatars ? 1 : 0);
+    rt::RegWriteDword(HKEY_LOCAL_MACHINE, rt::kRTShellKey, L"PolicyTemplates",
+                      opts.policyTemplates ? 1 : 0);
+    InstallPolicyTemplates(dir, opts.policyTemplates, log);
     Appendf(log, L"  Components: Start menu%s%s%s", opts.colorSync ? L", automatic color" : L"",
             opts.colorSync && opts.colorSyncAccent ? L" (+ accent)" : L"",
             opts.roundedAvatars ? L", circular account pictures" : L"");

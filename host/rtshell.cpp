@@ -879,6 +879,10 @@ int Uninstall(bool quiet)
     if (keepLogging)
         rt::RegWriteDword(HKEY_LOCAL_MACHINE, rt::kRTShellKey, L"Logging", logging);
 
+    // gpedit templates back to stock
+    rt::Log(L"uninstall: %d policy file(s) restored",
+            rt::RestoreProtectedFiles(rt::PolicyBackupDir(), rt::PolicyDefinitionsDir()));
+
     // 3) files: install folder, logs, search cache
     rt::Log(L"uninstall: removing files");
     rt::LogShutdown();  // our log is in ProgramData

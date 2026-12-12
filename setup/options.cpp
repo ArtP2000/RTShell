@@ -15,6 +15,7 @@ enum
     IDC_COLORSYNC = 101,
     IDC_ACCENT = 102,
     IDC_AVATARS = 103,
+    IDC_POLICY = 104,
 };
 
 struct Ctl
@@ -36,8 +37,10 @@ const Ctl kControls[] = {
      BS_AUTOCHECKBOX | WS_TABSTOP, IDC_ACCENT, {22, 48, 250, 60}},
     {L"BUTTON", L"Rounded user pictures (Start, sign-in screen, Control Panel)",
      BS_AUTOCHECKBOX | WS_TABSTOP, IDC_AVATARS, {10, 64, 250, 76}},
-    {L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP | WS_GROUP, IDOK, {146, 96, 196, 110}},
-    {L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL, {202, 96, 252, 110}},
+    {L"BUTTON", L"Start menu Group Policy templates from Windows RT 8.1 Update 3",
+     BS_AUTOCHECKBOX | WS_TABSTOP, IDC_POLICY, {10, 80, 250, 92}},
+    {L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP | WS_GROUP, IDOK, {146, 112, 196, 126}},
+    {L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL, {202, 112, 252, 126}},
 };
 
 void SetCheck(HWND dlg, int id, bool on)
@@ -71,6 +74,7 @@ INT_PTR CALLBACK DlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam)
         SetCheck(dlg, IDC_COLORSYNC, opts->colorSync);
         SetCheck(dlg, IDC_ACCENT, opts->colorSyncAccent);
         SetCheck(dlg, IDC_AVATARS, opts->roundedAvatars);
+        SetCheck(dlg, IDC_POLICY, opts->policyTemplates);
         EnableWindow(GetDlgItem(dlg, IDC_ACCENT), opts->colorSync);
         SetFocus(GetDlgItem(dlg, IDOK));
         return FALSE;
@@ -87,6 +91,7 @@ INT_PTR CALLBACK DlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam)
             opts->colorSync = GetCheck(dlg, IDC_COLORSYNC);
             opts->colorSyncAccent = GetCheck(dlg, IDC_ACCENT);
             opts->roundedAvatars = GetCheck(dlg, IDC_AVATARS);
+            opts->policyTemplates = GetCheck(dlg, IDC_POLICY);
             EndDialog(dlg, IDOK);
             return TRUE;
         }
@@ -107,7 +112,7 @@ std::vector<WORD> BuildTemplate()
     dt->style = DS_MODALFRAME | DS_CENTER | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU;
     dt->cdit = 0;
     dt->cx = 262;
-    dt->cy = 118;
+    dt->cy = 134;
     t.push_back(0);  // no menu
     t.push_back(0);  // default class
     for (const wchar_t* p = L"Advanced settings"; *p; ++p)

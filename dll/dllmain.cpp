@@ -41,7 +41,7 @@ void InstallLoadLibraryHook()
     void* p = kb ? (void*)GetProcAddress(kb, "LoadLibraryExW") : nullptr;
     if (p)
     {
-        // is somebody else (secondsystem, other vxkex bullshit) already patching it?
+        // Logging=1: is somebody else (secondsystem, other vxkex bullshit) already patching it?
         const BYTE* b = (const BYTE*)p;
         rt::Log(L"kernelbase!LoadLibraryExW %p before our hook: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
                 p, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9]);
@@ -65,12 +65,16 @@ void StartExplorerFeatures()
 
     if (startOn)
     {
-        // we now store tiles in a separate tiles store for menu, just like rt instead of taking start screen one
+        // we now store tiles in a separate tiles store for menu, just like rt instead of lazy grabbin start screen one
         rt::Feature_MenuStore_Init(g_self, rt::DefaultLayout_Pending());
         rt::Feature_Search_EarlyHooks();
+        rt::Feature_MenuVerbs_Init();
+        rt::Feature_TileInput_Init();
         rt::Feature_StartMenu_Init();
         rt::Feature_Search_Init();
     }
+    else
+        rt::Feature_MenuVerbs_Remove();
     if (rt::FeatureEnabled(L"RoundedAvatars"))
         rt::Feature_UserTile_Init();
     rt::Feature_TaskbarTab_Init();
@@ -100,6 +104,7 @@ INIT_ONCE g_initOnce = INIT_ONCE_STATIC_INIT;
 volatile LONG g_initDone = 0;
 volatile DWORD g_initTid = 0;
 
+// instruction / stack pointer of a CONTEXT (x64: Rip/Rsp, x86: Eip/Esp)
 #ifdef RTSHELL_X86
 #define kInstrPtr(c) ((ULONG_PTR)(c).Eip)
 #define kStackPtr(c) ((ULONG_PTR)(c).Esp)
@@ -362,14 +367,14 @@ extern "C" HRESULT __stdcall DllGetClassObject(REFCLSID clsid, REFIID riid, void
     return g_filterFactory.QueryInterface(riid, ppv);
 }
 
-// never unload: the hooks live in this dll
+// never unload: the hooks live in this DLL.
 extern "C" HRESULT __stdcall DllCanUnloadNow()
 {
     return S_FALSE;
 }
 
 // called by rtshell.exe via CreateRemoteThread(GetProcAddress("RTShellUnload"))
-// when the user turns RTShell off without restarting explorer
+// when the user turns RTShell off without restarting the shell
 extern "C" __declspec(dllexport) DWORD WINAPI RTShellUnload(LPVOID)
 {
     rt::Log(L"RTShellUnload");
@@ -378,6 +383,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI RTShellUnload(LPVOID)
     rt::Feature_UserTile_Uninit();
     rt::Feature_Search_Uninit();
     rt::Feature_StartMenu_Uninit();
+    rt::Feature_MenuVerbs_Remove();
     rt::Feature_TaskbarTab_Uninit();
     rt::HookShutdown();
     rt::LogShutdown();

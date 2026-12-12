@@ -84,3 +84,14 @@ twinui.dll	CSwitchModeView::UpdatePearlInfo	?UpdatePearlInfo@CSwitchModeView@@UE
 twinui.dll	CSwitchList::_PositionWindow	?_PositionWindow@CSwitchList@@AEAAXPEBUPEARL_VISUAL_PROPERTIES@@@Z
 twinui.dll	CSwitchList::IsTaskbarVisible	?IsTaskbarVisible@CSwitchList@@UEAA_NXZ
 twinui.dll	CLauncherSwitchListItem::SetDesktopPearlProperties	?SetDesktopPearlProperties@CLauncherSwitchListItem@@UEAAXPEBUPEARL_VISUAL_PROPERTIES@@@Z
+# twinui.dll : rt touch behaviour on tiles (no edit mode / app bar with the menu on)
+twinui.dll	CPressAndHoldGestureProvider::_SendChangeEditModeEvent	?_SendChangeEditModeEvent@CPressAndHoldGestureProvider@@AEAAXW4Change@ChangeEditModeEvent@@@Z
+twinui.dll	CTileSelectionBehavior::GestureDetected	?GestureDetected@CTileSelectionBehavior@@UEAAXW4GESTURE_PROVIDER_GESTURE@@NNUCPoint@Geometry@@PEA_N@Z
+twinui.dll	CTileSelectionBehavior::_OnKeyboardEvent	?_OnKeyboardEvent@CTileSelectionBehavior@@AEAAXPEAUKeyboardEvent@DirectUI@@@Z
+twinui.dll	CTileSelectionBehavior::_ChangeSelection	?_ChangeSelection@CTileSelectionBehavior@@AEAAXW4ChangeSelectionFlags@@W4GRID_HOW_SELECTED_FLAGS@@@Z
+twinui.dll	CTileSelectionBehavior::_FireContextMenuEvent	?_FireContextMenuEvent@CTileSelectionBehavior@@AEAAXW4GRID_HOW_SELECTED_FLAGS@@@Z
+twinui.dll	CTileView::_ChangeSelectionState	?_ChangeSelectionState@CTileView@@AEAAJ_KW4GRID_SELECTION_STATE_CHANGE@@W4GRID_HOW_SELECTED_FLAGS@@@Z
+twinui.dll	CTileView::_ShowCommandBarForSelectedItems	?_ShowCommandBarForSelectedItems@CTileView@@AEAAJW4GRID_HOW_SELECTED_FLAGS@@_NW4COMMANDBAR_SHOW_FLAGS@@@Z
+twinui.dll	CTileView::_OnInvokeCommandBar	?_OnInvokeCommandBar@CTileView@@IEAAXW4EDGEGESTURE_INVOCATION_KIND@@_N@Z
+twinui.dll	CTileView::InvokeContextMenuAsync	?InvokeContextMenuAsync@CTileView@@AEAAXW4GRID_HOW_SELECTED_FLAGS@@@Z
+twinui.dll	ChangeEditModeEventType	?ChangeEditModeEventType@@3VUID@@A

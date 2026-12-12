@@ -4,9 +4,12 @@
 #include <shlobj.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <aclapi.h>
+#include <sddl.h>
 
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "advapi32.lib")
 
 namespace rt
 {
@@ -425,5 +428,211 @@ bool EnableDebugPrivilege()
     }
     CloseHandle(token);
     return ok;
+}
+
+static void EnablePrivilege(const wchar_t* name)
+{
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok))
+        return;
+    TOKEN_PRIVILEGES tp = {};
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    if (LookupPrivilegeValueW(nullptr, name, &tp.Privileges[0].Luid))
+        AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr);
+    CloseHandle(tok);
+}
+
+static void FilePrivileges()
+{
+    EnablePrivilege(SE_TAKE_OWNERSHIP_NAME);
+    EnablePrivilege(SE_RESTORE_NAME);
+    EnablePrivilege(SE_BACKUP_NAME);
+}
+
+// admins become owner + get full control so we can overwrite it
+static bool TakeFile(const std::wstring& path)
+{
+    SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
+    PSID admins = nullptr;
+    if (!AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS, 0, 0,
+                                  0, 0, 0, 0, &admins))
+        return false;
+    bool ok = SetNamedSecurityInfoW((LPWSTR)path.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                                    admins, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+    PACL oldDacl = nullptr, newDacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (ok && GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+                                    nullptr, &oldDacl, nullptr, &sd) == ERROR_SUCCESS)
+    {
+        EXPLICIT_ACCESSW ea = {};
+        ea.grfAccessPermissions = GENERIC_ALL;
+        ea.grfAccessMode = SET_ACCESS;
+        ea.grfInheritance = NO_INHERITANCE;
+        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea.Trustee.TrusteeType = TRUSTEE_IS_GROUP;
+        ea.Trustee.ptstrName = (LPWSTR)admins;
+        if (SetEntriesInAclW(1, &ea, oldDacl, &newDacl) == ERROR_SUCCESS)
+            ok = SetNamedSecurityInfoW((LPWSTR)path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                       nullptr, nullptr, newDacl, nullptr) == ERROR_SUCCESS;
+    }
+    if (newDacl)
+        LocalFree(newDacl);
+    if (sd)
+        LocalFree(sd);
+    FreeSid(admins);
+    SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    return ok;
+}
+
+static bool WriteSmallFile(const std::wstring& path, const void* data, DWORD size)
+{
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;
+    DWORD wr = 0;
+    const bool ok = WriteFile(f, data, size, &wr, nullptr) && wr == size;
+    CloseHandle(f);
+    return ok;
+}
+
+static std::wstring ReadSddl(const std::wstring& path)
+{
+    std::wstring r;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return r;
+    const DWORD size = GetFileSize(f, nullptr);
+    if (size != INVALID_FILE_SIZE && size < 65536)
+    {
+        r.resize(size / sizeof(wchar_t));
+        DWORD rd = 0;
+        if (!r.empty() && !ReadFile(f, &r[0], size, &rd, nullptr))
+            r.clear();
+    }
+    CloseHandle(f);
+    return r;
+}
+
+std::wstring PolicyDefinitionsDir()
+{
+    wchar_t win[MAX_PATH] = {};
+    GetWindowsDirectoryW(win, MAX_PATH);
+    return std::wstring(win) + L"\\PolicyDefinitions";
+}
+
+std::wstring PolicyBackupDir()
+{
+    const std::wstring pd = ProgramDataDir();
+    return pd.empty() ? pd : pd + L"\\backup\\PolicyDefinitions";
+}
+
+bool ReplaceProtectedFile(const std::wstring& dst, const std::wstring& src, const std::wstring& backup)
+{
+    FilePrivileges();
+    SHCreateDirectoryExW(nullptr, backup.substr(0, backup.find_last_of(L'\\')).c_str(), nullptr);
+    const bool exists = GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES;
+    const bool backedUp = GetFileAttributesW(backup.c_str()) != INVALID_FILE_ATTRIBUTES ||
+                          GetFileAttributesW((backup + L".new").c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (!backedUp)
+    {
+        if (exists)
+        {
+            // first time: keep the original + who owned it
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            if (GetNamedSecurityInfoW(dst.c_str(), SE_FILE_OBJECT,
+                                      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, nullptr,
+                                      nullptr, nullptr, nullptr, &sd) == ERROR_SUCCESS)
+            {
+                LPWSTR sddl = nullptr;
+                if (ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                        sd, SDDL_REVISION_1, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                        &sddl, nullptr))
+                {
+                    WriteSmallFile(backup + L".sddl", sddl, (DWORD)(wcslen(sddl) * sizeof(wchar_t)));
+                    LocalFree(sddl);
+                }
+                LocalFree(sd);
+            }
+            if (!CopyFileW(dst.c_str(), backup.c_str(), FALSE))
+                return false;
+        }
+        else
+            WriteSmallFile(backup + L".new", "", 0);
+    }
+    if (exists && !TakeFile(dst))
+        return false;
+    SHCreateDirectoryExW(nullptr, dst.substr(0, dst.find_last_of(L'\\')).c_str(), nullptr);
+    return CopyFileW(src.c_str(), dst.c_str(), FALSE) != FALSE;
+}
+
+int RestoreProtectedFiles(const std::wstring& backupRoot, const std::wstring& targetRoot)
+{
+    if (backupRoot.empty() || GetFileAttributesW(backupRoot.c_str()) == INVALID_FILE_ATTRIBUTES)
+        return 0;
+    FilePrivileges();
+    int n = 0;
+    std::vector<std::wstring> stack = {L""};
+    while (!stack.empty())
+    {
+        const std::wstring rel = stack.back();
+        stack.pop_back();
+        WIN32_FIND_DATAW fd = {};
+        HANDLE f = FindFirstFileW((backupRoot + rel + L"\\*").c_str(), &fd);
+        if (f == INVALID_HANDLE_VALUE)
+            continue;
+        do
+        {
+            const std::wstring name = fd.cFileName;
+            if (name == L"." || name == L"..")
+                continue;
+            const std::wstring r = rel + L"\\" + name;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            {
+                stack.push_back(r);
+                continue;
+            }
+            const size_t dot = name.find_last_of(L'.');
+            const std::wstring ext = dot == std::wstring::npos ? L"" : name.substr(dot);
+            if (!_wcsicmp(ext.c_str(), L".sddl"))
+                continue;
+            if (!_wcsicmp(ext.c_str(), L".new"))
+            {
+                // we added it, nothing was there before
+                const std::wstring dst = targetRoot + r.substr(0, r.size() - 4);
+                SetFileAttributesW(dst.c_str(), FILE_ATTRIBUTE_NORMAL);
+                if (DeleteFileW(dst.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND)
+                    ++n;
+                DeleteFileW((backupRoot + r).c_str());
+                continue;
+            }
+            const std::wstring dst = targetRoot + r;
+            TakeFile(dst);
+            if (CopyFileW((backupRoot + r).c_str(), dst.c_str(), FALSE))
+            {
+                ++n;
+                // owner (trustedinstaller) + acl back like before
+                const std::wstring sddl = ReadSddl(backupRoot + r + L".sddl");
+                PSECURITY_DESCRIPTOR sd = nullptr;
+                if (!sddl.empty() && ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                                         sddl.c_str(), SDDL_REVISION_1, &sd, nullptr))
+                {
+                    PSID owner = nullptr;
+                    PACL dacl = nullptr;
+                    BOOL def = FALSE, present = FALSE;
+                    GetSecurityDescriptorOwner(sd, &owner, &def);
+                    GetSecurityDescriptorDacl(sd, &present, &dacl, &def);
+                    SetNamedSecurityInfoW((LPWSTR)dst.c_str(), SE_FILE_OBJECT,
+                                          OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                          owner, nullptr, present ? dacl : nullptr, nullptr);
+                    LocalFree(sd);
+                }
+                DeleteFileW((backupRoot + r).c_str());
+                DeleteFileW((backupRoot + r + L".sddl").c_str());
+            }
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
+    return n;
 }
 }  // namespace rt

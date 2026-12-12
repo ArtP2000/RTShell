@@ -1,0 +1,8 @@
+Windows Registry Editor Version 5.00
+
+; bring the start is back toast back (up to 3x)
+[HKEY_CURRENT_USER\Software\RTShell]
+"StartMenuNotification"=dword:00000001
+
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced]
+"RTStartMenuNotificationDisplayCount"=dword:00000000

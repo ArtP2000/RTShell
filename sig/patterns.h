@@ -71,6 +71,17 @@ extern const rt::sig::Target kSystemTile_Initialize;
 extern const rt::sig::Target kSystemTileElement_AdjustName;
 extern const rt::sig::Target kLauncherSettings_GetScaleFactor;
 extern const rt::sig::Target kLauncherSettings_Global;  // twinui (data)
+// rt touch on tiles
+extern const rt::sig::Target kPressHold_SendChangeEditMode;
+extern const rt::sig::Target kTileSel_GestureDetected;
+extern const rt::sig::Target kTileSel_OnKeyboardEvent;
+extern const rt::sig::Target kTileSel_ChangeSelection;
+extern const rt::sig::Target kTileSel_FireContextMenuEvent;
+extern const rt::sig::Target kTileView_ChangeSelectionState;
+extern const rt::sig::Target kTileView_ShowCommandBar;
+extern const rt::sig::Target kTileView_OnInvokeCommandBar;
+extern const rt::sig::Target kTileView_InvokeContextMenuAsync;
+extern const rt::sig::Target kChangeEditModeEventType;  // twinui (data)
 
 // for the log, how many we resolved
 struct NamedTarget

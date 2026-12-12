@@ -54,6 +54,7 @@ struct InstallOptions
     bool colorSync = true;  // start color follows window color
     bool colorSyncAccent = true;  // + accent
     bool roundedAvatars = true;  // round avatars
+    bool policyTemplates = true;  // rtu3 startmenu.admx/adml into PolicyDefinitions
 };
 bool ShowAdvancedSettings(HWND owner, InstallOptions* opts);
 

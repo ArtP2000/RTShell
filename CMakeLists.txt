@@ -102,6 +102,8 @@ add_library(rtshell_hook SHARED
     dll/feature_taskbarmenuprophook.cpp
     dll/feature_defaultlayout.cpp
     dll/feature_menustore.cpp
+    dll/feature_menuverbs.cpp
+    dll/feature_tileinput.cpp
     dll/rtshell_hook.rc
 )
 target_link_libraries(rtshell_hook PRIVATE rtcommon minhook
@@ -132,13 +134,12 @@ target_link_libraries(rtshell-setup PRIVATE rtcommon comctl32 comdlg32 shlwapi u
 # helper scripts next to the exes
 add_custom_command(TARGET rtshell-setup POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            ${CMAKE_CURRENT_SOURCE_DIR}/scripts/enable-logs.reg
-            $<TARGET_FILE_DIR:rtshell-setup>/enable-logs.reg
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sib-notification-off.reg
-            ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sib-notification-on.reg
+            ${CMAKE_CURRENT_SOURCE_DIR}/scripts/rtshell-logging-on.reg
+            ${CMAKE_CURRENT_SOURCE_DIR}/scripts/rtshell-logging-off.reg
+            ${CMAKE_CURRENT_SOURCE_DIR}/scripts/rtshell-notification-off.reg
+            ${CMAKE_CURRENT_SOURCE_DIR}/scripts/rtshell-notification-on.reg
             $<TARGET_FILE_DIR:rtshell-setup>
-    COMMENT "Copying tools .reg files to the output folder")
+    COMMENT "Copying the logging and notification .reg files to the output folder")
 
 # installer stub, wizard glues the payload onto a copy
 add_executable(rtshell-installer-stub WIN32

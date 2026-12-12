@@ -1,5 +1,5 @@
-// the rtu3 dv2-dui start menu itself, ported from windhawk win81-start-menu-revival with my custom fixes (for dead tiles, start orb incorrect color, proper context menu behavior)
-// credits to: Allieistyping, Reprety, Amrsatrio from ep project 
+// the rtu3 dv2-dui start menu itself, ported from windhawk win81-start-menu-revival with my custom fixes
+// credits to: allieistyping, Reprety, amrsatrio from ep project 
 
 #include <intrin.h>
 #include <cstddef>
@@ -539,7 +539,7 @@ void BuildStartMenu(void* self)
         return;
     }
 
-    // same sequence as the windcrack mod, just so a fault logs instead of killing explorer
+    // same sequence as the windcrack mod, seh just so a fault logs instead of killing explorer
     __try
     {
         if (pOrigCloseStartMenu)
@@ -1691,6 +1691,55 @@ bool IsPointerContextMenu(int x, int y, HWND owner)
            abs(pt.x - x) <= 3 && abs(pt.y - y) <= 3;
 }
 
+// menu shows "run as different user" always on desktop skus (license value
+// explorer-AlwaysShowRunAsDifferentUser), rt only with shift. go the rt way:
+// drop it unless shift is down or ShowRunAsDifferentUserInStart policy is on
+bool SameMenuText(const wchar_t* item, const wchar_t* res)
+{
+    wchar_t a[128] = {}, b[128] = {};
+    int n = 0;
+    for (const wchar_t* p = item; *p && *p != L'\t' && n < 127; ++p)
+        if (*p != L'&')
+            a[n++] = *p;
+    n = 0;
+    for (const wchar_t* p = res; *p && *p != L'\t' && n < 127; ++p)
+        if (*p != L'&')
+            b[n++] = *p;
+    return b[0] && _wcsicmp(a, b) == 0;
+}
+
+void StripRunAsUser(HMENU m, HWND owner)
+{
+    if (!m || GetKeyState(VK_SHIFT) < 0 || !(IsInStartMenuWindow(owner) || CursorInStartMenu()))
+        return;
+    DWORD pol = 0;
+    if (rt::RegReadDword(HKEY_CURRENT_USER, L"Software\\Policies\\Microsoft\\Windows\\Explorer",
+                         L"ShowRunAsDifferentUserInStart", &pol) && pol)
+        return;
+    const UINT ids[] = {8502, 8558};  // twinui "Run as different user" / "Run as &different user"
+    std::vector<std::wstring> texts;
+    for (HMODULE mod : {GetModuleHandleW(L"twinui.dll"), (HMODULE)g_twinuiMui})
+        for (UINT id : ids)
+        {
+            wchar_t buf[128] = {};
+            if (mod && LoadStringW(mod, id, buf, ARRAYSIZE(buf)) > 0)
+                texts.push_back(buf);
+        }
+    for (int i = GetMenuItemCount(m) - 1; i >= 0; --i)
+    {
+        wchar_t t[128] = {};
+        if (GetMenuStringW(m, i, t, ARRAYSIZE(t), MF_BYPOSITION) <= 0)
+            continue;
+        for (const auto& r : texts)
+            if (SameMenuText(t, r.c_str()))
+            {
+                DeleteMenu(m, i, MF_BYPOSITION);
+                rt::Log(L"Start menu: hid run as different user (no shift)");
+                break;
+            }
+    }
+}
+
 using TrackPopupMenuEx_t = BOOL(WINAPI*)(HMENU, UINT, int, int, HWND, LPTPMPARAMS);
 TrackPopupMenuEx_t pOrigTrackPopupMenuEx = nullptr;
 BOOL WINAPI Hook_TrackPopupMenuEx(HMENU m, UINT f, int x, int y, HWND w, LPTPMPARAMS prm)
@@ -1701,6 +1750,8 @@ BOOL WINAPI Hook_TrackPopupMenuEx(HMENU m, UINT f, int x, int y, HWND w, LPTPMPA
         SetLastError(0);
         return 0;
     }
+    if (StartOn())
+        StripRunAsUser(m, w);
     return pOrigTrackPopupMenuEx(m, f, x, y, w, prm);
 }
 
@@ -1714,6 +1765,8 @@ BOOL WINAPI Hook_TrackPopupMenu(HMENU m, UINT f, int x, int y, int res, HWND w, 
         SetLastError(0);
         return 0;
     }
+    if (StartOn())
+        StripRunAsUser(m, w);
     return pOrigTrackPopupMenu(m, f, x, y, res, w, r);
 }
 

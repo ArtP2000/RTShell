@@ -167,7 +167,7 @@ const wchar_t kWroteStart[] = L"ColorSyncWroteStart";
 const wchar_t kWroteAccent[] = L"ColorSyncWroteAccent";
 
 // remove a StartColor/AccentColor override only if it is still the one we wrote,
-// so a colour the user picked in pc settings is never touched (cause from what i saw rt also disables auto colorize when you disable start menu and returns to 8.1 normal behavior)
+// so a colour the user picked in pc settings is never touched (cause from what i saw rt also disables auto colorize when you disable start menu and returns to 8.1 normal beh.)
 bool RemoveOurOverride(const wchar_t* value, const wchar_t* memo)
 {
     DWORD ours = 0, cur = 0;
@@ -208,7 +208,7 @@ void SyncColors(const wchar_t* why)
     if (g_accent)
         put(L"AccentColorMenu", accent);
 
-    // what the x64 shell actually draws from - only in automatic color mode
+    // what the x64 shell actually draws from - only in automatic colour mode
     const bool autoColor = AutoColorization();
     if (autoColor)
     {
