@@ -5,6 +5,8 @@
 
 #include <shlwapi.h>
 #include <objbase.h>
+#include <propidl.h>
+#include <propkeydef.h>
 #include <string>
 #include <vector>
 #include <utility>
@@ -1221,6 +1223,776 @@ void HookTypeToSearch(HMODULE h)
                                                                                           : 0);
 }
 
+// "show all results for" row of the menu search: 9785 loads its prefix through a resource lookup and
+// when that comes back empty the row is just the bare query ("paint"). log what the lookup gives and
+// fill in the text ourselves if it failed
+using GetResString_t = HRESULT(__fastcall*)(PCWSTR key, void* out);
+GetResString_t g_getResStringOrig = nullptr;
+
+HRESULT FillShowAllText(void* out)
+{
+    using Create_t = HRESULT(WINAPI*)(PCWSTR, UINT32, void**);
+    HMODULE cb = GetModuleHandleW(L"combase.dll");
+    Create_t create = cb ? (Create_t)GetProcAddress(cb, "WindowsCreateString") : nullptr;
+    if (!create)
+        return E_FAIL;
+    const bool pl = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_POLISH;
+    const wchar_t* t = pl ? L"Poka\u017c wszystkie wyniki dla \u201e%1\u201d" : L"Show all results for \u201c%1\u201d";
+    return create(t, (UINT32)wcslen(t), (void**)out);
+}
+
+HRESULT __fastcall Hook_GetResString(PCWSTR key, void* out)
+{
+    HRESULT hr = g_getResStringOrig(key, out);
+    if (key && out && wcscmp(key, L"StartMenuSearch/ShowAllResultsFormat") == 0)
+    {
+        void* hs = *(void**)out;
+        bool empty = !hs;
+        if (hs)
+        {
+            HMODULE cb = GetModuleHandleW(L"combase.dll");
+            using Len_t = UINT32(WINAPI*)(void*);
+            Len_t len = cb ? (Len_t)GetProcAddress(cb, "WindowsGetStringLen") : nullptr;
+            empty = len && len(hs) == 0;
+        }
+        static volatile LONG s_n = 0;
+        if (InterlockedIncrement(&s_n) <= 3)
+            rt::Log(L"search: ShowAllResultsFormat lookup hr=0x%08X empty=%d", (unsigned)hr, empty ? 1 : 0);
+        if (FAILED(hr) || empty)
+        {
+            const HRESULT f = FillShowAllText(out);
+            if (SUCCEEDED(f))
+            {
+                if (s_n <= 3)
+                    rt::Log(L"search: ShowAllResultsFormat filled in by RTShell");
+                return S_OK;
+            }
+        }
+    }
+    return hr;
+}
+
+void HookShowAllText(HMODULE h)
+{
+#ifdef RTSHELL_X86
+    static const FixedTarget kGet = {0x265349, {0x6A, 0x0C, 0xB8, -1, -1, -1, -1, 0xE8}, 8};
+#else
+    static const FixedTarget kGet = {0xC32CC,
+        {0x48, 0x8B, 0xC4, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7, 0x40}, 14};
+#endif
+    if (!MatchFixed(h, kGet))
+    {
+        rt::Log(L"search: resource lookup signature mismatch, show all text not hooked");
+        return;
+    }
+    rt::Log(L"search: show all text hook ok=%d",
+            rt::Hook((BYTE*)h + kGet.rva, (void*)Hook_GetResString, (void**)&g_getResStringOrig) ? 1 : 0);
+}
+
+// the "show all results" row. the ui side (kind 12, template, text) is the same in 9785 and rt, the
+// difference is in searchfolder.dll: rt's 17904 one reads the "SearchView" the ui sends and, for the Start
+// menu view (3), adds an extra query record before the normal one: type 12, id "Charm.Local,29.1", rank
+// 0xF4242. the x64 8.1 one (17415) ignores SearchView and only ever adds the normal one (type 7, 28.1).
+// so: remember SearchView from the ui, and in front of searchfolder's query record builder add the rt one
+#ifndef RTSHELL_X86
+static volatile LONG g_searchView = -1;
+HWND MenuHwnd();
+
+// ui: generic "set named property" (target, vt, name, PROPVARIANT*), SearchView goes through it
+typedef HRESULT (__fastcall *SetNamedPropFn)(void*, DWORD, const wchar_t*, const PROPVARIANT*);
+static SetNamedPropFn g_setNamedPropOrig;
+
+static HRESULT __fastcall Hook_SetNamedProp(void* t, DWORD vt, const wchar_t* name, const PROPVARIANT* v)
+{
+    __try
+    {
+        if (name && v && !lstrcmpW(name, L"SearchView") && v->vt != VT_UI4)
+            rt::Log(L"search: SearchView with vt=%u", v->vt);
+        if (name && v && v->vt == VT_UI4 && !lstrcmpW(name, L"SearchView"))
+        {
+            LONG old = InterlockedExchange(&g_searchView, (LONG)v->ulVal);
+            if (old != (LONG)v->ulVal)
+                rt::Log(L"search: SearchView = %lu", v->ulVal);
+        }
+    }
+    __except (1) {}
+    return g_setNamedPropOrig(t, vt, name, v);
+}
+
+// searchfolder: query record builder (this, rank, query, ?, ?, isQuery, collection)
+typedef HRESULT (__fastcall *QueryRecFn)(void*, DWORD, void*, void*, void*, BYTE, IUnknown*);
+static QueryRecFn g_queryRecOrig;
+static const PROPERTYKEY* g_typeKey;
+static const PROPERTYKEY* g_idKey;
+
+static const IID kIID_IPropertyStore = {0x886D8EEB, 0x8CF2, 0x4446, {0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99}};
+
+// IObjectCollection stand-in, only AddObject does something: retags the record before passing it on
+struct ShowAllColl
+{
+    void** vtbl;
+    IUnknown* real;
+};
+
+static HRESULT __stdcall Sac_QI(ShowAllColl* c, REFIID r, void** o) { return c->real->QueryInterface(r, o); }
+static ULONG __stdcall Sac_AddRef(ShowAllColl*) { return 2; }
+static ULONG __stdcall Sac_Release(ShowAllColl*) { return 1; }
+template <int N> static HRESULT __stdcall Sac_Fwd1(ShowAllColl* c, void* a)
+{
+    return ((HRESULT(__stdcall*)(IUnknown*, void*))(*(void***)c->real)[N])(c->real, a);
+}
+template <int N> static HRESULT __stdcall Sac_Fwd3(ShowAllColl* c, void* a, void* b, void* d)
+{
+    return ((HRESULT(__stdcall*)(IUnknown*, void*, void*, void*))(*(void***)c->real)[N])(c->real, a, b, d);
+}
+static HRESULT __stdcall Sac_Clear(ShowAllColl* c)
+{
+    return ((HRESULT(__stdcall*)(IUnknown*))(*(void***)c->real)[8])(c->real);
+}
+
+
+// logging wrapper around the show-all record: who reads it, which keys, through what interface
+static volatile DWORD g_showAllAt;  // tick of the last show all record (menu search pass going on)
+static const PROPERTYKEY kRankKey = {{0x28636AA6, 0x953D, 0x11D2, {0xB5, 0xD6, 0x00, 0xC0, 0x4F, 0xD9, 0x18, 0xD0}}, 26};
+
+static HRESULT __stdcall Sac_AddObject(ShowAllColl* c, IUnknown* rec)
+{
+    // IPropertyStore::SetValue is slot 6
+    void* ps = nullptr;
+    if (rec && SUCCEEDED(rec->QueryInterface(kIID_IPropertyStore, &ps)) && ps)
+    {
+        typedef HRESULT(__stdcall * SetValueFn)(void*, const PROPERTYKEY&, const PROPVARIANT&);
+        SetValueFn set = (SetValueFn)(*(void***)ps)[6];
+        PROPVARIANT v = {};
+        v.vt = VT_UI4;
+        v.ulVal = 12;
+        HRESULT h1 = set(ps, *g_typeKey, v);
+        PropVariantInit(&v);
+        v.vt = VT_LPWSTR;
+        v.pwszVal = (LPWSTR)L"Charm.Local,29.1";
+        HRESULT h2 = set(ps, *g_idKey, v);
+        // name stays the bare query (clicking it searches that), the row text is made in the ui.
+        // rank under the query rows like the separate kind 12 list on rt
+        PropVariantInit(&v);
+        v.vt = VT_I4;
+        v.lVal = 0xF4240;
+        set(ps, kRankKey, v);
+        ((IUnknown*)ps)->Release();
+        g_showAllAt = GetTickCount();
+        static volatile LONG s_n;
+        if (InterlockedIncrement(&s_n) <= 5)
+            rt::Log(L"search: show all record added (type 0x%08X, id 0x%08X)", (unsigned)h1, (unsigned)h2);
+    }
+    return ((HRESULT(__stdcall*)(IUnknown*, IUnknown*))(*(void***)c->real)[5])(c->real, rec);
+}
+
+static void* g_sacVtbl[] = {
+    (void*)Sac_QI, (void*)Sac_AddRef, (void*)Sac_Release,
+    (void*)Sac_Fwd1<3>,     // GetCount
+    (void*)Sac_Fwd3<4>,     // GetAt (index, riid, ppv)
+    (void*)Sac_AddObject,
+    (void*)Sac_Fwd1<6>,     // AddFromArray
+    (void*)Sac_Fwd1<7>,     // RemoveObjectAt
+    (void*)Sac_Clear,
+};
+
+static volatile LONG g_queryRecSeen;
+
+
+static HRESULT __fastcall Hook_QueryRec(void* self, DWORD rank, void* query, void* r9, void* a5, BYTE isQuery, IUnknown* coll)
+{
+    // rt checks SearchView == 3, but 9785 doesnt always send it (didnt in the logs), so also go by
+    // "our Start menu is on screen" - the charm pane never is
+    const bool menu = MenuHwnd() != nullptr;
+    if (InterlockedIncrement(&g_queryRecSeen) <= 30)
+        rt::Log(L"search: query record rank=0x%X isQuery=%u view=%ld menu=%d", rank, isQuery, g_searchView, menu);
+    const bool startView = g_searchView == 3 || menu;
+    if (isQuery && coll && startView)
+    {
+        ShowAllColl c = {g_sacVtbl, coll};
+        g_queryRecOrig(self, 0xF4242, query, r9, a5, 1, (IUnknown*)&c);
+    }
+    return g_queryRecOrig(self, rank, query, r9, a5, isQuery, coll);
+}
+
+// 17904 copies 25 named values from the search context onto the query, 17415 only 23: SearchView and
+// SuggestionSource got added at the end. copy the list to a page near searchfolder (rel32), add those two,
+// point the lea at it and bump the loop end
+// free page within +-2 GB of a module, walks free regions both ways (the dll can sit low when it got rebased)
+static BYTE* PageNear(const void* mod, DWORD prot)
+{
+    const ULONG_PTR b = (ULONG_PTR)mod;
+    const ULONG_PTR span = 0x7FF00000;
+    const ULONG_PTR lo = b > span + 0x10000 ? b - span : 0x10000;
+    const ULONG_PTR hi = b + span;
+    for (int dir = 0; dir < 2; dir++)
+    {
+        ULONG_PTR a = dir == 0 ? (b & ~(ULONG_PTR)0xFFFF) - 0x10000 : (b & ~(ULONG_PTR)0xFFFF) + 0x10000;
+        while (a >= lo && a <= hi)
+        {
+            MEMORY_BASIC_INFORMATION mbi = {};
+            if (!VirtualQuery((void*)a, &mbi, sizeof(mbi)))
+                break;
+            if (mbi.State == MEM_FREE)
+            {
+                ULONG_PTR start = ((ULONG_PTR)mbi.BaseAddress + 0xFFFF) & ~(ULONG_PTR)0xFFFF;
+                ULONG_PTR end = (ULONG_PTR)mbi.BaseAddress + mbi.RegionSize;
+                if (dir == 0 && end > a + 0x10000)
+                    end = a + 0x10000;
+                for (ULONG_PTR c = dir == 0 ? ((end - 0x10000) & ~(ULONG_PTR)0xFFFF) : start;
+                     c >= start && c + 0x1000 <= end && c >= lo && c <= hi;
+                     c = dir == 0 ? c - 0x10000 : c + 0x10000)
+                    if (void* p = VirtualAlloc((void*)c, 0x1000, MEM_RESERVE | MEM_COMMIT, prot))
+                        return (BYTE*)p;
+            }
+            if (dir == 0)
+            {
+                if ((ULONG_PTR)mbi.AllocationBase && (ULONG_PTR)mbi.AllocationBase < a)
+                    a = ((ULONG_PTR)mbi.AllocationBase & ~(ULONG_PTR)0xFFFF) - 0x10000;
+                else
+                    a = (((ULONG_PTR)mbi.BaseAddress & ~(ULONG_PTR)0xFFFF)) - 0x10000;
+            }
+            else
+                a = (((ULONG_PTR)mbi.BaseAddress + mbi.RegionSize + 0xFFFF) & ~(ULONG_PTR)0xFFFF);
+        }
+    }
+    return nullptr;
+}
+
+static void ExtendQueryPropertyList(HMODULE sf)
+{
+    static const wchar_t kSearchView[] = L"SearchView";
+    static const wchar_t kSuggestionSource[] = L"SuggestionSource";
+    if (!sf)
+        return;
+    BYTE* lea = (BYTE*)sf + 0x405F2;   // lea r13, [rip+disp32]
+    BYTE* cmp = (BYTE*)sf + 0x4062F;   // cmp rsi, 0B8h
+    static const BYTE kLea[] = {0x4C, 0x8D, 0x2D};
+    static const BYTE kCmp[] = {0x48, 0x81, 0xFE, 0xB8, 0x00, 0x00, 0x00};
+    if (memcmp(lea, kLea, 3) || memcmp(cmp, kCmp, 7))
+    {
+        rt::Log(L"search: property list: code not as expected, left alone");
+        return;
+    }
+    void** table = (void**)(lea + 7 + *(INT32*)(lea + 3));
+    if (table != (void**)((BYTE*)sf + 0x71FB0) || lstrcmpW((const wchar_t*)table[22], L"Referer"))
+    {
+        rt::Log(L"search: property list: table not as expected, left alone");
+        return;
+    }
+    // free page within 2 GB below the module
+    void** mine = (void**)PageNear(sf, PAGE_READWRITE);
+    if (!mine)
+    {
+        rt::Log(L"search: property list: no page near SearchFolder.dll");
+        return;
+    }
+    memcpy(mine, table, 23 * sizeof(void*));
+    mine[23] = (void*)kSearchView;
+    mine[24] = (void*)kSuggestionSource;
+    DWORD old = 0;
+    VirtualProtect(mine, 0x1000, PAGE_READONLY, &old);
+    const INT64 disp = (BYTE*)mine - (lea + 7);
+    if (disp != (INT32)disp)
+    {
+        rt::Log(L"search: property list: page too far");
+        return;
+    }
+    if (VirtualProtect(lea, 0x40, PAGE_EXECUTE_READWRITE, &old))
+    {
+        *(INT32*)(lea + 3) = (INT32)disp;
+        *(DWORD*)(cmp + 3) = 25 * sizeof(void*);
+        VirtualProtect(lea, 0x40, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), lea, 0x40);
+        rt::Log(L"search: property list: 23 -> 25 names (SearchView, SuggestionSource) like 17904");
+    }
+}
+
+static void HookShowAllSource(HMODULE ui)
+{
+    static const FixedTarget kSetNamed = {0x708A8,
+        {0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x68}, 16};
+    int ok = 0;
+    if (MatchFixed(ui, kSetNamed) && rt::Hook((BYTE*)ui + kSetNamed.rva, (void*)Hook_SetNamedProp, (void**)&g_setNamedPropOrig))
+        ++ok;
+    else
+        rt::Log(L"search: show all: SearchView hook failed");
+
+    // 6.3.9600.17415 x64 searchfolder.dll
+    HMODULE sf = LoadLibraryW(L"SearchFolder.dll");
+    static const FixedTarget kRec = {0x4E830,
+        {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10, 0x48, 0x89, 0x70, 0x18, 0x48, 0x89, 0x78, 0x20, 0x48}, 16};
+    // the hardcoded "type 7" store and the key it uses, to be sure it's the same build
+    static const FixedTarget kType7 = {0x4E927, {0xC7, 0x45, 0xE8, 0x07, 0x00, 0x00, 0x00}, 7};
+    static const BYTE kTypeKey[20] = {0x53, 0x49, 0xAD, 0xE1, 0x52, 0xA7, 0x3C, 0x44, 0x93, 0xBF,
+                                      0x80, 0xC7, 0x52, 0x55, 0x66, 0xC2, 0x02, 0x00, 0x00, 0x00};
+    if (sf && MatchFixed(sf, kRec) && MatchFixed(sf, kType7) &&
+        !memcmp((BYTE*)sf + 0x72F98, kTypeKey, 20) && !memcmp((BYTE*)sf + 0x73990, kTypeKey, 16) &&
+        *(DWORD*)((BYTE*)sf + 0x73990 + 16) == 5)
+    {
+        g_typeKey = (const PROPERTYKEY*)((BYTE*)sf + 0x72F98);
+        g_idKey = (const PROPERTYKEY*)((BYTE*)sf + 0x73990);
+        if (rt::Hook((BYTE*)sf + kRec.rva, (void*)Hook_QueryRec, (void**)&g_queryRecOrig))
+            ++ok;
+    }
+    else
+        rt::Log(L"search: show all: SearchFolder.dll %p is not the 17415 build we know", sf);
+    ExtendQueryPropertyList(sf);
+    rt::Log(L"search: show all row hooks %d/2", ok);
+}
+
+// the row itself lives in the system Windows.UI.Search.dll (17415), not in our 9785 copy: that one turns the
+// records into list items, picks the templates and does the text. it has no idea about type 12 / kind 12,
+// so the show all record goes through as a query row (kind 1) with its own "showall_" id, gets rt's
+// StartMenuShowAllResults template (magnifier) and the "show all results for ..." text, while its name stays
+// the bare query so clicking it searches the query. like on rt the plain query / history rows are hidden
+// under the menu, the show all row is the only one there
+static const PROPERTYKEY kSaName = {{0xB725F130, 0x47EF, 0x101A, {0xA5, 0xF1, 0x02, 0x60, 0x8C, 0x9E, 0xEB, 0xAC}}, 10};
+static const PROPERTYKEY kSaType = {{0xE1AD4953, 0xA752, 0x443C, {0x93, 0xBF, 0x80, 0xC7, 0x52, 0x55, 0x66, 0xC2}}, 2};
+static const PROPERTYKEY kSaId = {{0xE1AD4953, 0xA752, 0x443C, {0x93, 0xBF, 0x80, 0xC7, 0x52, 0x55, 0x66, 0xC2}}, 5};
+static const IID kIID_ShellItem2 = {0x7E9FB0D3, 0x919F, 0x4307, {0xAB, 0x2E, 0x9B, 0x18, 0x60, 0x31, 0x0C, 0x93}};
+static const IID kIID_ShellItem = {0x43826D1E, 0xE718, 0x42EE, {0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE}};
+static const IID kIID_PropValue = {0x4BD682DD, 0x7554, 0x40E9, {0x9A, 0x9B, 0x82, 0x65, 0x4E, 0xDE, 0x7E, 0x62}};
+static const IID kIID_PVStatics = {0x629BDBC8, 0xD932, 0x4FF4, {0x96, 0xB9, 0x8D, 0x96, 0xC5, 0xC1, 0xE8, 0x58}};
+#define SA_SLOT(o, i) ((*(void***)(o))[i])
+
+// the record's type comes back empty through the system schema for 12, this answers 12 for it
+struct SaStore
+{
+    void** vtbl;
+    LONG refs;
+    void* real;
+};
+static HRESULT __stdcall SaS_QI(SaStore* s, REFIID r, void** o)
+{
+    if (IsEqualIID(r, IID_IUnknown) || IsEqualIID(r, kIID_IPropertyStore))
+    {
+        InterlockedIncrement(&s->refs);
+        *o = s;
+        return S_OK;
+    }
+    return ((IUnknown*)s->real)->QueryInterface(r, o);
+}
+static ULONG __stdcall SaS_AddRef(SaStore* s) { return InterlockedIncrement(&s->refs); }
+static ULONG __stdcall SaS_Release(SaStore* s)
+{
+    const LONG n = InterlockedDecrement(&s->refs);
+    if (!n)
+    {
+        ((IUnknown*)s->real)->Release();
+        delete s;
+    }
+    return n;
+}
+static HRESULT __stdcall SaS_GetCount(SaStore* s, DWORD* c) { return ((HRESULT(__stdcall*)(void*, DWORD*))SA_SLOT(s->real, 3))(s->real, c); }
+static HRESULT __stdcall SaS_GetAt(SaStore* s, DWORD i, PROPERTYKEY* k) { return ((HRESULT(__stdcall*)(void*, DWORD, PROPERTYKEY*))SA_SLOT(s->real, 4))(s->real, i, k); }
+static HRESULT __stdcall SaS_GetValue(SaStore* s, const PROPERTYKEY& k, PROPVARIANT* v)
+{
+    if (IsEqualPropertyKey(k, kSaType) && v)
+    {
+        PropVariantInit(v);
+        v->vt = VT_UI4;
+        v->ulVal = 12;
+        return S_OK;
+    }
+    return ((HRESULT(__stdcall*)(void*, const PROPERTYKEY&, PROPVARIANT*))SA_SLOT(s->real, 5))(s->real, k, v);
+}
+static HRESULT __stdcall SaS_SetValue(SaStore* s, const PROPERTYKEY& k, const PROPVARIANT& v) { return ((HRESULT(__stdcall*)(void*, const PROPERTYKEY&, const PROPVARIANT&))SA_SLOT(s->real, 6))(s->real, k, v); }
+static HRESULT __stdcall SaS_Commit(SaStore* s) { return ((HRESULT(__stdcall*)(void*))SA_SLOT(s->real, 7))(s->real); }
+static void* g_saStoreVtbl[] = {(void*)SaS_QI, (void*)SaS_AddRef, (void*)SaS_Release, (void*)SaS_GetCount, (void*)SaS_GetAt,
+                                (void*)SaS_GetValue, (void*)SaS_SetValue, (void*)SaS_Commit};
+static void SaWrapStore(REFIID riid, void** ppv)
+{
+    if (ppv && *ppv && IsEqualIID(riid, kIID_IPropertyStore))
+        *ppv = new SaStore{g_saStoreVtbl, 1, *ppv};
+}
+
+struct SaItem
+{
+    void** vtbl;
+    LONG refs;
+    void* real;  // IShellItem2
+};
+typedef HRESULT (__stdcall *SaF6)(void*, void*, void*, void*, void*, void*);
+template <int N> static HRESULT __stdcall SaI_Fwd(SaItem* p, void* a, void* b, void* c, void* d, void* e)
+{
+    return ((SaF6)SA_SLOT(p->real, N))(p->real, a, b, c, d, e);
+}
+static HRESULT __stdcall SaI_QI(SaItem* p, REFIID r, void** o)
+{
+    if (IsEqualIID(r, IID_IUnknown) || IsEqualIID(r, kIID_ShellItem2) || IsEqualIID(r, kIID_ShellItem))
+    {
+        InterlockedIncrement(&p->refs);
+        *o = p;
+        return S_OK;
+    }
+    return ((IUnknown*)p->real)->QueryInterface(r, o);
+}
+static ULONG __stdcall SaI_AddRef(SaItem* p) { return InterlockedIncrement(&p->refs); }
+static ULONG __stdcall SaI_Release(SaItem* p)
+{
+    const LONG n = InterlockedDecrement(&p->refs);
+    if (!n)
+    {
+        ((IUnknown*)p->real)->Release();
+        delete p;
+    }
+    return n;
+}
+static HRESULT __stdcall SaI_GetPS(SaItem* p, DWORD f, REFIID r, void** o)
+{
+    const HRESULT hr = ((HRESULT(__stdcall*)(void*, DWORD, REFIID, void**))SA_SLOT(p->real, 8))(p->real, f, r, o);
+    if (SUCCEEDED(hr))
+        SaWrapStore(r, o);
+    return hr;
+}
+static HRESULT __stdcall SaI_GetPSCO(SaItem* p, DWORD f, IUnknown* u, REFIID r, void** o)
+{
+    const HRESULT hr = ((HRESULT(__stdcall*)(void*, DWORD, IUnknown*, REFIID, void**))SA_SLOT(p->real, 9))(p->real, f, u, r, o);
+    if (SUCCEEDED(hr))
+        SaWrapStore(r, o);
+    return hr;
+}
+static HRESULT __stdcall SaI_GetPSFK(SaItem* p, const PROPERTYKEY* k, UINT n, DWORD f, REFIID r, void** o)
+{
+    const HRESULT hr = ((HRESULT(__stdcall*)(void*, const PROPERTYKEY*, UINT, DWORD, REFIID, void**))SA_SLOT(p->real, 10))(p->real, k, n, f, r, o);
+    if (SUCCEEDED(hr))
+        SaWrapStore(r, o);
+    return hr;
+}
+static HRESULT __stdcall SaI_GetProperty(SaItem* p, const PROPERTYKEY& k, PROPVARIANT* v)
+{
+    if (IsEqualPropertyKey(k, kSaType) && v)
+    {
+        PropVariantInit(v);
+        v->vt = VT_UI4;
+        v->ulVal = 12;
+        return S_OK;
+    }
+    return ((HRESULT(__stdcall*)(void*, const PROPERTYKEY&, PROPVARIANT*))SA_SLOT(p->real, 13))(p->real, k, v);
+}
+static HRESULT __stdcall SaI_GetUInt32(SaItem* p, const PROPERTYKEY& k, ULONG* u)
+{
+    if (IsEqualPropertyKey(k, kSaType) && u)
+    {
+        *u = 12;
+        return S_OK;
+    }
+    return ((HRESULT(__stdcall*)(void*, const PROPERTYKEY&, ULONG*))SA_SLOT(p->real, 18))(p->real, k, u);
+}
+static void* g_saItemVtbl[] = {(void*)SaI_QI, (void*)SaI_AddRef, (void*)SaI_Release,
+                               (void*)SaI_Fwd<3>, (void*)SaI_Fwd<4>, (void*)SaI_Fwd<5>, (void*)SaI_Fwd<6>, (void*)SaI_Fwd<7>,
+                               (void*)SaI_GetPS, (void*)SaI_GetPSCO, (void*)SaI_GetPSFK, (void*)SaI_Fwd<11>, (void*)SaI_Fwd<12>,
+                               (void*)SaI_GetProperty, (void*)SaI_Fwd<14>, (void*)SaI_Fwd<15>, (void*)SaI_Fwd<16>, (void*)SaI_Fwd<17>,
+                               (void*)SaI_GetUInt32, (void*)SaI_Fwd<19>, (void*)SaI_Fwd<20>};
+
+static bool SaReadStr(IUnknown* item, const PROPERTYKEY& k, wchar_t* buf, int n)
+{
+    buf[0] = 0;
+    void* si = nullptr;
+    if (!item || FAILED(item->QueryInterface(kIID_ShellItem2, &si)) || !si)
+        return false;
+    PROPVARIANT v;
+    PropVariantInit(&v);
+    ((HRESULT(__stdcall*)(void*, const PROPERTYKEY&, PROPVARIANT*))SA_SLOT(si, 13))(si, k, &v);
+    const bool ok = v.vt == VT_LPWSTR && v.pwszVal;
+    if (ok)
+        lstrcpynW(buf, v.pwszVal, n);
+    PropVariantClear(&v);
+    ((IUnknown*)si)->Release();
+    return ok;
+}
+
+// "show all results for “%1”" in the user's language, rt has it as StartMenuSearch/ShowAllResultsFormat
+static const wchar_t* SaFormat()
+{
+    return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_POLISH ? L"Poka\u017c wszystkie wyniki dla \u201e%1\u201d"
+                                                                     : L"Show all results for \u201c%1\u201d";
+}
+// the fixed part up to the query, to spot old rows of this kind that ended up in the search history
+static bool SaLooksLikeShowAll(const wchar_t* t)
+{
+    for (const wchar_t* f : {L"Poka\u017c wszystkie wyniki dla \u201e", L"Show all results for \u201c"})
+        if (!wcsncmp(t, f, wcslen(f)))
+            return true;
+    return false;
+}
+// row text: the query goes in, every word of the fixed part gets a zero width space in front so the hit
+// highlighting only lights up the query, like on rt
+static std::wstring SaRowText(const wchar_t* q)
+{
+    std::wstring out;
+    const wchar_t* f = SaFormat();
+    bool wordStart = true;
+    for (const wchar_t* p = f; *p; ++p)
+    {
+        if (p[0] == L'%' && p[1] == L'1')
+        {
+            out += q;
+            ++p;
+            wordStart = false;
+            continue;
+        }
+        if (wordStart && *p != L' ')
+            out += L'\u200B';
+        out += *p;
+        wordStart = *p == L' ';
+    }
+    return out;
+}
+
+static wchar_t g_saTyped[260];
+static int g_saIdOff = -1;  // where the item keeps its id ("showall_..."), +0x28 in 17415
+
+static bool SaItemIsShowAll(BYTE* it)
+{
+    if (!it || IsBadReadPtr(it, 0x100))
+        return false;
+    for (int o = 0; o < 0x100; o += 8)
+    {
+        if (g_saIdOff >= 0 && o != g_saIdOff)
+            continue;
+        const wchar_t* p = *(const wchar_t**)(it + o);
+        if (!p || ((ULONG_PTR)p & 1) || IsBadReadPtr(p, 18))
+            continue;
+        if (!memcmp(p, L"showall_", 16))
+        {
+            if (g_saIdOff < 0)
+                rt::Log(L"search: show all item id at +0x%X", o);
+            g_saIdOff = o;
+            return true;
+        }
+    }
+    return false;
+}
+
+static IUnknown* SaBoxString(const wchar_t* s, UINT32 len)
+{
+    using WCS = HRESULT(WINAPI*)(PCWSTR, UINT32, void**);
+    using WDS = HRESULT(WINAPI*)(void*);
+    using RGAF = HRESULT(WINAPI*)(void*, REFIID, void**);
+    HMODULE cb = GetModuleHandleW(L"combase.dll");
+    static WCS wcs = (WCS)GetProcAddress(cb, "WindowsCreateString");
+    static WDS wds = (WDS)GetProcAddress(cb, "WindowsDeleteString");
+    static RGAF rgaf = (RGAF)GetProcAddress(cb, "RoGetActivationFactory");
+    if (!wcs || !wds || !rgaf)
+        return nullptr;
+    void* cls = nullptr;
+    void* f = nullptr;
+    wcs(L"Windows.Foundation.PropertyValue", 32, &cls);
+    if (cls)
+        rgaf(cls, kIID_PVStatics, &f);
+    if (cls)
+        wds(cls);
+    if (!f)
+        return nullptr;
+    IUnknown* r = nullptr;
+    void* h = nullptr;
+    wcs(s, len, &h);
+    ((HRESULT(__stdcall*)(void*, void*, IUnknown**))SA_SLOT(f, 18))(f, h, &r);  // CreateString
+    if (h)
+        wds(h);
+    ((IUnknown*)f)->Release();
+    return r;
+}
+
+// record -> item id + kind
+typedef HRESULT (*SaConvFn)(void*, void*, ULONG_PTR, void*, DWORD*, void*, void*, void*);
+static SaConvFn g_saConvOrig;
+
+static HRESULT SaConvert(void* a, void* b, ULONG_PTR c, void* outId, DWORD* outKind, void* f, void* g, void* h)
+{
+    void* si = nullptr;
+    wchar_t id[64];
+    SaReadStr((IUnknown*)b, kSaId, id, 64);
+    if (!lstrcmpW(id, L"Charm.Local,29.1") && SUCCEEDED(((IUnknown*)b)->QueryInterface(kIID_ShellItem2, &si)) && si)
+    {
+        SaItem* px = new SaItem{g_saItemVtbl, 1, si};
+        const HRESULT hr = g_saConvOrig(a, px, c, outId, outKind, f, g, h);
+        SaI_Release(px);
+        return hr;
+    }
+    return g_saConvOrig(a, b, c, outId, outKind, f, g, h);
+}
+
+static HRESULT HookSaConv(void* a, void* b, ULONG_PTR c, void* outId, DWORD* outKind, void* f, void* g, void* h)
+{
+    wchar_t id[64], nm[300];
+    SaReadStr((IUnknown*)b, kSaId, id, 64);
+    if (wcsncmp(id, L"Charm.Local,", 12))
+        return SaConvert(a, b, c, outId, outKind, f, g, h);
+    SaReadStr((IUnknown*)b, kSaName, nm, 300);
+    const bool showAll = !lstrcmpW(id, L"Charm.Local,29.1");
+    if (!lstrcmpW(id, L"Charm.Local,28.1"))
+        lstrcpynW(g_saTyped, nm, 260);
+    const char* why = nullptr;
+    if (!showAll && SaLooksLikeShowAll(nm))
+        why = "old show all row from the search history";  // clicked before this build
+    else if (!showAll && GetTickCount() - g_showAllAt < 2000)
+        why = "query row, the menu only shows the show all row";
+    else if (showAll)
+    {
+        // one per search, for what was typed (28.1), not for a history suggestion
+        static wchar_t last[300];
+        static DWORD lastT;
+        const DWORD now = GetTickCount();
+        if (lstrcmpW(nm, g_saTyped) || (!lstrcmpW(nm, last) && now - lastT < 500))
+            why = "show all for something else than what was typed";
+        else
+        {
+            lstrcpynW(last, nm, 300);
+            lastT = now;
+        }
+    }
+    const HRESULT hr = SaConvert(a, b, c, outId, outKind, f, g, h);
+    if (why && outKind)
+    {
+        *outKind = 0;  // no list takes kind 0, so the row just isnt there
+        static volatile LONG s_n;
+        if (InterlockedIncrement(&s_n) <= 10)
+            rt::Log(L"search: '%s' (%s) hidden: %S", nm, id, why);
+    }
+    return hr;
+}
+
+// template key of an item: rt's magnifier template for the show all row
+typedef INT_PTR (*SaSelFn)(void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*);
+static SaSelFn g_saSelOrig;
+static INT_PTR HookSaSel(void* a, void* b, void* c, void* d, void* e, void* f, void* g, void* h, void* i, void* j, void* k, void* l)
+{
+    const INT_PTR r = g_saSelOrig(a, b, c, d, e, f, g, h, i, j, k, l);
+    if ((HRESULT)r >= 0 && c && *(DWORD*)((BYTE*)a + 0x20) == 1 && SaItemIsShowAll((BYTE*)a))
+    {
+        static const wchar_t kKey[] = L"GlobalSuggestions_QueryTemplate_StartMenuShowAllResults";
+        if (IUnknown* key = SaBoxString(kKey, (UINT32)wcslen(kKey)))
+        {
+            IUnknown** out = (IUnknown**)c;
+            if (*out)
+                (*out)->Release();
+            *out = key;
+        }
+    }
+    return r;
+}
+
+// item property getter for xaml, 6th arg is the value (Text) the hit highlight is made from
+typedef HRESULT (*SaGetFn)(void*, void*, void*, void*, ULONG_PTR, IUnknown*, void*, void*);
+static SaGetFn g_saGetOrig;
+static HRESULT HookSaGet(void* self, void* a2, void* a3, void* a4, ULONG_PTR a5, IUnknown* val, void* a7, void* a8)
+{
+    IUnknown* repl = nullptr;
+    if (val && g_saIdOff >= 0 && SaItemIsShowAll((BYTE*)self))
+    {
+        void* pv = nullptr;
+        if (SUCCEEDED(val->QueryInterface(kIID_PropValue, &pv)) && pv)
+        {
+            int type = 0;
+            ((HRESULT(__stdcall*)(void*, int*))SA_SLOT(pv, 6))(pv, &type);
+            void* hs = nullptr;
+            if (type == 12 && SUCCEEDED(((HRESULT(__stdcall*)(void*, void**))SA_SLOT(pv, 19))(pv, &hs)) && hs)
+            {
+                using GRB = PCWSTR(WINAPI*)(void*, UINT32*);
+                using WDS = HRESULT(WINAPI*)(void*);
+                static GRB grb = (GRB)GetProcAddress(GetModuleHandleW(L"combase.dll"), "WindowsGetStringRawBuffer");
+                static WDS wds = (WDS)GetProcAddress(GetModuleHandleW(L"combase.dll"), "WindowsDeleteString");
+                UINT32 n = 0;
+                const wchar_t* q = grb ? grb(hs, &n) : nullptr;
+                if (q && *q != L'\u200B')  // not done already
+                {
+                    const std::wstring t = SaRowText(std::wstring(q, n).c_str());
+                    repl = SaBoxString(t.c_str(), (UINT32)t.size());
+                }
+                if (wds)
+                    wds(hs);
+            }
+            ((IUnknown*)pv)->Release();
+        }
+    }
+    const HRESULT hr = g_saGetOrig(self, a2, a3, a4, a5, repl ? repl : val, a7, a8);
+    if (repl)
+        repl->Release();
+    return hr;
+}
+
+static BYTE* SaCaveNear(BYTE* b)
+{
+    return PageNear(b, PAGE_EXECUTE_READWRITE);
+}
+static void SaPut32(BYTE*& c, BYTE* target)
+{
+    *(INT32*)c = (INT32)(target - (c + 4));
+    c += 4;
+}
+
+// 6.3.9600.17415 x64 system Windows.UI.Search.dll
+static void HookShowAllSystemUi()
+{
+    wchar_t path[MAX_PATH];
+    GetSystemDirectoryW(path, MAX_PATH);
+    lstrcatW(path, L"\\Windows.UI.Search.dll");
+    BYTE* b = (BYTE*)LoadLibraryW(path);
+    static const FixedTarget kConv = {0x17D490, {0x48, 0x8B, 0xC4, 0x4C, 0x89, 0x48, 0x20, 0x44, 0x89, 0x40, 0x18, 0x48, 0x89, 0x48, 0x08, 0x55}, 16};
+    static const FixedTarget kSel = {0x17B8A0, {0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x55, 0x53, 0x56, 0x57}, 14};
+    static const FixedTarget kGet = {0x17AAE0, {0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57}, 13};
+    static const FixedTarget kType = {0x309979, {0x83, 0xF9, 0x0B, 0x75, 0x35, 0x48, 0x8D, 0x4D, 0x90, 0xE8, 0x49, 0xD8, 0xF0, 0xFF}, 14};
+    if (!b || !MatchFixed((HMODULE)b, kConv) || !MatchFixed((HMODULE)b, kSel) || !MatchFixed((HMODULE)b, kGet) ||
+        !MatchFixed((HMODULE)b, kType))
+    {
+        rt::Log(L"search: show all: system Windows.UI.Search.dll %p is not the 17415 one, row stays off", b);
+        return;
+    }
+    // record type 12 -> id "showall_<hash>", kind 1 (in place of "cmp ecx,0Bh / jne" in the type switch)
+    BYTE* cave = SaCaveNear(b);
+    if (!cave)
+    {
+        rt::Log(L"search: show all: no page near the system dll (%p)", b);
+        return;
+    }
+    BYTE* sShowAll = cave + 0x400;
+    memcpy(sShowAll, L"showall_", 18);
+    BYTE* c = cave;
+    *c++ = 0x83; *c++ = 0xF9; *c++ = 0x0B;                    // cmp ecx, 0Bh
+    *c++ = 0x0F; *c++ = 0x84; SaPut32(c, b + 0x30997E);       // je rich_ like before
+    *c++ = 0x83; *c++ = 0xF9; *c++ = 0x0C;                    // cmp ecx, 0Ch
+    *c++ = 0x0F; *c++ = 0x85; SaPut32(c, b + 0x3099B3);       // jne like before
+    *c++ = 0x48; *c++ = 0x8D; *c++ = 0x4D; *c++ = 0x90;       // lea rcx, [rbp-70h]
+    *c++ = 0xE8; SaPut32(c, b + 0x2171D0);
+    *c++ = 0x4C; *c++ = 0x8D; *c++ = 0x44; *c++ = 0x24; *c++ = 0x30;  // lea r8, [rsp+30h]
+    *c++ = 0x48; *c++ = 0x8D; *c++ = 0x0D; SaPut32(c, sShowAll);       // lea rcx, L"showall_"
+    *c++ = 0x4C; *c++ = 0x8B; *c++ = 0xC8;                    // mov r9, rax
+    *c++ = 0x49; *c++ = 0x8B; *c++ = 0xD7;                    // mov rdx, r15
+    *c++ = 0xE8; SaPut32(c, b + 0x17E550);
+    *c++ = 0x44; *c++ = 0x8B; *c++ = 0xF0;                    // mov r14d, eax
+    *c++ = 0x85; *c++ = 0xC0;                                 // test eax, eax
+    *c++ = 0x0F; *c++ = 0x88; SaPut32(c, b + 0x17D8C6);       // js error
+    *c++ = 0xBE; *c++ = 0x01; *c++ = 0x00; *c++ = 0x00; *c++ = 0x00;  // mov esi, 1 (a query row)
+    *c++ = 0xE9; SaPut32(c, b + 0x17D8CC);
+    FlushInstructionCache(GetCurrentProcess(), cave, 0x100);
+    BYTE jmp[5] = {0xE9};
+    *(INT32*)(jmp + 1) = (INT32)(cave - (b + 0x309979 + 5));
+    DWORD old = 0;
+    bool ok = VirtualProtect(b + 0x309979, 5, PAGE_EXECUTE_READWRITE, &old) != FALSE;
+    if (ok)
+    {
+        memcpy(b + 0x309979, jmp, 5);
+        VirtualProtect(b + 0x309979, 5, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), b + 0x309979, 5);
+    }
+    const int hooks = (rt::Hook(b + kConv.rva, (void*)HookSaConv, (void**)&g_saConvOrig) ? 1 : 0) +
+                      (rt::Hook(b + kSel.rva, (void*)HookSaSel, (void**)&g_saSelOrig) ? 1 : 0) +
+                      (rt::Hook(b + kGet.rva, (void*)HookSaGet, (void**)&g_saGetOrig) ? 1 : 0);
+    rt::Log(L"search: show all row in the system ui (%p, cave %p): type patch %d, hooks %d/3", b, cave, ok ? 1 : 0, hooks);
+}
+
+void HookShowAllRow(HMODULE h)
+{
+    HookShowAllSource(h);
+    HookShowAllSystemUi();
+}
+#else
+void HookShowAllRow(HMODULE) { rt::Log(L"search: show all row not done for x86"); }
+#endif
+
 // stub for rt-only ITypeToSearchPriv2 {F695E830}, stock says E_NOINTERFACE
 const GUID kIidF695 = {0xF695E830, 0xCEDE, 0x42BA, {0x82, 0x0E, 0x7C, 0x57, 0xA5, 0xAC, 0x19, 0x8C}};
 const GUID kIidPaneStatics = {0x9572ADF1, 0x8F1D, 0x481F, {0xA1, 0x5B, 0xC6, 0x16, 0x55, 0xF1, 0x6A, 0x0E}};
@@ -1650,6 +2422,8 @@ void LoadCustomSearchDll()
     rt::Log(L"search: build 9785 Windows.UI.Search.dll loaded at %p", h);
     PrepopulateSearchFactories(h);
     HookTypeToSearch(h);
+    HookShowAllText(h);
+    HookShowAllRow(h);
 }
 
 DWORD WINAPI SearchLoadThread(LPVOID)

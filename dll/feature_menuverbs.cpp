@@ -16,6 +16,7 @@ const wchar_t kListValue[] = L"MenuVerbKeys";
 
 const wchar_t kTaskbandPin[] = L"{90AA3A4E-1CBA-4233-B8BB-535773D48449}";
 const wchar_t kStartMenuPin[] = L"{a2a9545d-a0c2-42b4-9708-a0b2badd77c8}";
+const wchar_t kLnkVerb[] = L"lnkfile\\shell\\uninstall";  // dev7 put this one in, cleaned up below
 
 struct Val
 {
@@ -42,34 +43,28 @@ std::vector<Key> RtKeys()
         k.push_back({std::wstring(p) + L"\\shellex\\ContextMenuHandlers\\" + kStartMenuPin,
                      {{L"", L"Start Menu Pin"}}});
 
-    // all apps verbs, rt has applies-to on these. thats why recent list has no run as admin there
-    const std::wstring aa = L"Launcher.AllAppsDesktopApplication\\Shell\\";
-    const wchar_t exeMsc[] = L"(System.Link.TargetExtension:=.exe OR System.Link.TargetExtension:=.msc)";
-    k.push_back({aa + L"RunAs",
-                 {{L"", L"Run as administrator"},
-                  {L"AppliesTo", std::wstring(L"(System.StructuredQuery.CustomProperty.Integer:=1 OR "
-                                              L"System.StructuredQuery.CustomProperty.Integer:=3) AND ") + exeMsc},
-                  {L"MuiVerb", L"@twinui.dll,-8504"},
-                  {L"MultiSelectModel", L"Single"},
-                  {L"Property", L"System.AppUserModel.BestShortcut"},
-                  {L"VerbToInvoke", L"runas"},
-                  {L"HasLUAShield", L""}}});
-    k.push_back({aa + L"RunAsUser",
-                 {{L"", L"Run as different user"},
-                  {L"AppliesTo", std::wstring(L"(System.StructuredQuery.CustomProperty.Integer:=2 OR "
-                                              L"System.StructuredQuery.CustomProperty.Integer:=3) AND ") + exeMsc},
-                  {L"MuiVerb", L"@twinui.dll,-8502"},
-                  {L"MultiSelectModel", L"Single"},
-                  {L"Property", L"System.AppUserModel.BestShortcut"},
-                  {L"VerbToInvoke", L"runasuser"}}});
-    k.push_back({aa + L"Uninstall",
-                 {{L"", L"Uninstall"},
-                  {L"AppliesTo", std::wstring(exeMsc) +
-                                     L" AND System.AppUserModel.InstalledBy:<>System.AppUserModel.InstalledBy#System"},
-                  {L"MuiVerb", L"@twinui.dll,-4010"},
-                  {L"MultiSelectModel", L"Single"},
-                  {L"ControlPanelName", L"Microsoft.ProgramsAndFeatures"},
-                  {L"SuppressionPolicyEx", L"{7F5617D4-F16D-422F-8F85-3B5342F48348}"}}});
+    // x64 explorer binds the items to Launcher.DesktopApplication (rt uses the AllApps one with
+    // applies-to conditions), so the shield and the pin handlers have to go on that one too
+    for (const wchar_t* p : {L"Launcher.DesktopApplication", L"Launcher.AllAppsDesktopApplication"})
+    {
+        k.push_back({std::wstring(p) + L"\\shellex\\ContextMenuHandlers\\" + kTaskbandPin, {{L"", L"Taskband Pin"}}});
+        k.push_back({std::wstring(p) + L"\\shellex\\ContextMenuHandlers\\" + kStartMenuPin, {{L"", L"Start Menu Pin"}}});
+        k.push_back({std::wstring(p) + L"\\shellex\\ContextMenuHandlers\\PintoStartScreen",
+                     {{L"", L"{470C0EBD-5D73-4d58-9CED-E91E22E23282}"}}});
+    }
+
+    // same applies-to conditions as rt: folders (documents etc) get no new window / admin / uninstall.
+    // rt shows uninstall on every desktop app, windows ones too (paint, calc...), so same here
+    const std::wstring exe = L"(System.Link.TargetExtension:=.exe OR System.Link.TargetExtension:=.msc)";
+    const std::wstring& uninst = exe;
+    for (const wchar_t* p : {L"Launcher.DesktopApplication", L"Launcher.AllAppsDesktopApplication"})
+    {
+        const std::wstring sh = std::wstring(p) + L"\\Shell\\";
+        k.push_back({sh + L"OpenNewWindow", {{L"AppliesTo", exe}}});
+        k.push_back({sh + L"RunAs", {{L"AppliesTo", exe}, {L"HasLUAShield", L""}}});
+        k.push_back({sh + L"RunAsUser", {{L"AppliesTo", exe}}});
+        k.push_back({sh + L"Uninstall", {{L"AppliesTo", uninst}}});
+    }
 
     // x64 may not even have the old start menu pin class registered
     k.push_back({std::wstring(L"CLSID\\") + kStartMenuPin,
@@ -176,9 +171,28 @@ HKEY MakeKey(const std::wstring& rel, std::vector<std::wstring>& made)
     }
 }
 
-void Apply()
+void DropOurs()
 {
     std::vector<std::wstring> made = LoadList();
+    for (auto it = made.rbegin(); it != made.rend(); ++it)
+        RegDeleteTreeW(HKEY_CURRENT_USER, (kClasses + *it).c_str());
+    SaveList({});
+    // the shortcut verb goes away even if the list got lost, it'd show on every start menu shortcut otherwise
+    const std::wstring lnk = std::wstring(kClasses) + kLnkVerb;
+    HKEY h = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, lnk.c_str(), 0, KEY_READ, &h) == ERROR_SUCCESS)
+    {
+        const bool ours = RegQueryValueExW(h, L"RTShell", nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+        RegCloseKey(h);
+        if (ours)
+            RegDeleteTreeW(HKEY_CURRENT_USER, lnk.c_str());
+    }
+}
+
+void Apply()
+{
+    DropOurs();
+    std::vector<std::wstring> made;
     for (const Key& k : RtKeys())
     {
         // dont register the pin class if windows already has it
@@ -210,13 +224,7 @@ bool Feature_MenuVerbs_Init()
 
 void Feature_MenuVerbs_Remove()
 {
-    std::vector<std::wstring> made = LoadList();
-    if (made.empty())
-        return;
-    // deepest first
-    for (auto it = made.rbegin(); it != made.rend(); ++it)
-        RegDeleteTreeW(HKEY_CURRENT_USER, (kClasses + *it).c_str());
-    SaveList({});
-    rt::Log(L"Menu verbs: removed %u keys", (unsigned)made.size());
+    DropOurs();
+    rt::Log(L"Menu verbs: removed");
 }
 }  // namespace rt

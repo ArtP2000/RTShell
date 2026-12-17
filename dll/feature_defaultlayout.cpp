@@ -194,11 +194,24 @@ namespace rt
 {
 bool DefaultLayout_Pending()
 {
-    DWORD stamp = 0, applied = 0;
-    if (!RegReadDword(HKEY_LOCAL_MACHINE, kRTShellKey, L"DefaultLayoutStamp", &stamp) || !stamp)
-        return false;
-    RegReadDword(HKEY_CURRENT_USER, kUserKey, L"DefaultLayoutApplied", &applied);
-    return applied != stamp;
+    // only the very first rtshell run for this user ever: the menu's own tile store doesnt exist yet.
+    // reinstalls / updates / uninstall+install keep whatever the user made (uninstall leaves the store alone).
+    // checked once, before twinui gets to create the file
+    static int pending = -1;
+    if (pending < 0)
+    {
+        PWSTR p = nullptr;
+        std::wstring dir;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &p)) && p)
+            dir = std::wstring(p) + L"\\Microsoft\\Windows\\";
+        CoTaskMemFree(p);
+        bool any = dir.empty();
+        for (const wchar_t* f : {L"appsFolder.menu.itemdata-ms", L"appsFolder.menu.itemdata-ms.bak"})
+            any |= GetFileAttributesW((dir + f).c_str()) != INVALID_FILE_ATTRIBUTES;
+        pending = any ? 0 : 1;
+        Log(L"Default layout: menu tile store %s", any ? L"exists, layout left as is" : L"missing, first run - rt default layout");
+    }
+    return pending == 1;
 }
 
 bool Feature_DefaultLayout_Init()

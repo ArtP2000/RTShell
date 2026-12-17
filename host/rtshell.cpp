@@ -638,6 +638,64 @@ void LogTargetModules(DWORD pid, const wchar_t* tag)
     CloseHandle(snap);
 }
 
+// kb3033055 colours: on a not activated 8.1 the session colour section (Local\SessionImmersiveColorPreference,
+// start + accent colour that every app's uxtheme reads) is read-only for the user, so the wallpaper colour never
+// reaches metro. rt in menu mode gets it everywhere, so the service (system) opens the section writable and
+// hands explorer a handle; the hook dll writes the menu colours into it. value goes to a volatile key
+using NtOpenSection_t = LONG(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES);
+void GiveColorSection(DWORD pid)
+{
+    static auto ntOpen = (NtOpenSection_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtOpenSection");
+    DWORD session = 0;
+    if (!ntOpen || !ProcessIdToSessionId(pid, &session))
+        return;
+    wchar_t name[160];
+    if (session)
+        swprintf_s(name, L"\\Sessions\\%lu\\BaseNamedObjects\\SessionImmersiveColorPreference", session);
+    else
+        wcscpy_s(name, L"\\BaseNamedObjects\\SessionImmersiveColorPreference");
+    UNICODE_STRING us;
+    us.Buffer = name;
+    us.Length = (USHORT)(wcslen(name) * sizeof(wchar_t));
+    us.MaximumLength = us.Length + sizeof(wchar_t);
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+    HANDLE sec = nullptr;
+    LONG st = -1;
+    for (int i = 0; i < 40 && (st = ntOpen(&sec, SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_QUERY, &oa)) < 0; i++)
+        Sleep(250);  // uxtheme / theme service makes it at logon, may be a bit late
+    if (st < 0)
+    {
+        rt::Log(L"service: colour section for session %lu not opened (0x%08X)", session, (unsigned)st);
+        return;
+    }
+    HANDLE proc = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid);
+    HANDLE theirs = nullptr;
+    const bool ok = proc && DuplicateHandle(GetCurrentProcess(), sec, proc, &theirs,
+                                            SECTION_MAP_READ | SECTION_MAP_WRITE, FALSE, 0);
+    if (proc)
+        CloseHandle(proc);
+    CloseHandle(sec);
+    if (!ok)
+    {
+        rt::Log(L"service: colour section handle for pid=%lu failed %lu", pid, GetLastError());
+        return;
+    }
+    HKEY k = nullptr;
+    const std::wstring sub = std::wstring(rt::kRTShellKey) + L"\\Runtime";
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, sub.c_str(), 0, nullptr, REG_OPTION_VOLATILE, KEY_SET_VALUE, nullptr, &k,
+                        nullptr) == ERROR_SUCCESS)
+    {
+        wchar_t v[40];
+        swprintf_s(v, L"ColorSection_%lu", pid);
+        const ULONGLONG h = (ULONGLONG)(ULONG_PTR)theirs;
+        RegSetValueExW(k, v, 0, REG_QWORD, (const BYTE*)&h, sizeof(h));
+        RegCloseKey(k);
+    }
+    rt::Log(L"service: explorer pid=%lu got the session %lu colour section (0x%llX)", pid, session,
+            (unsigned long long)(ULONG_PTR)theirs);
+}
+
 DWORD WINAPI InjectWorker(LPVOID p)
 {
     InjectJob job = *(InjectJob*)p;
@@ -667,6 +725,8 @@ DWORD WINAPI InjectWorker(LPVOID p)
         if (InjectInto(job.pid, dll, attempt > 0))
         {
             rt::Log(L"service: hooked %s pid=%lu", job.logon ? L"logonui" : L"explorer", job.pid);
+            if (!job.logon)
+                GiveColorSection(job.pid);
             Sleep(4000);
             LogTargetModules(job.pid, L"4 s after injection");
             return 0;
@@ -821,6 +881,61 @@ void RemoveColorOverride(const wchar_t* value, const wchar_t* memo)
         rt::RegDeleteValue(HKEY_CURRENT_USER, rt::kAccentKey, value);
 }
 
+// uninstall: explorer holds the hook dll, so kill it before the files go and bring it back after.
+// winlogon usually respawns the shell on its own, if not start it with the non elevated token
+void KillExplorer()
+{
+    for (DWORD pid : FindProcesses(L"explorer.exe", true))
+        if (HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid))
+        {
+            TerminateProcess(h, 0);
+            WaitForSingleObject(h, 5000);
+            CloseHandle(h);
+        }
+}
+
+void StartExplorerIfMissing()
+{
+    for (int i = 0; i < 6; ++i)
+    {
+        Sleep(500);
+        if (!FindProcesses(L"explorer.exe", true).empty())
+            return;
+    }
+    wchar_t win[MAX_PATH] = {};
+    GetWindowsDirectoryW(win, MAX_PATH);
+    std::wstring exe = std::wstring(win) + L"\\explorer.exe";
+    std::wstring cmd = L"\"" + exe + L"\"";
+
+    HANDLE tok = nullptr, linked = nullptr, prim = nullptr;
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi = {};
+    bool ok = false;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &tok))
+    {
+        TOKEN_LINKED_TOKEN lt = {};
+        DWORD cb = 0;
+        if (GetTokenInformation(tok, TokenLinkedToken, &lt, sizeof(lt), &cb) && lt.LinkedToken)
+        {
+            linked = lt.LinkedToken;
+            if (DuplicateTokenEx(linked, TOKEN_ALL_ACCESS, nullptr, SecurityImpersonation, TokenPrimary, &prim))
+                ok = CreateProcessAsUserW(prim, nullptr, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr,
+                                          &si, &pi) != FALSE;
+        }
+    }
+    if (!ok)
+        ok = CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi) != FALSE;
+    rt::Log(L"uninstall: explorer started by hand (%d)", ok ? 1 : 0);
+    if (ok)
+    {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    for (HANDLE h : {prim, linked, tok})
+        if (h)
+            CloseHandle(h);
+}
+
 int Uninstall(bool quiet)
 {
     if (!IsElevated())
@@ -883,6 +998,10 @@ int Uninstall(bool quiet)
     rt::Log(L"uninstall: %d policy file(s) restored",
             rt::RestoreProtectedFiles(rt::PolicyBackupDir(), rt::PolicyDefinitionsDir()));
 
+    // explorer lets go of the hook dll, it comes back after the cleanup
+    rt::Log(L"uninstall: restarting explorer");
+    KillExplorer();
+
     // 3) files: install folder, logs, search cache
     rt::Log(L"uninstall: removing files");
     rt::LogShutdown();  // our log is in ProgramData
@@ -893,11 +1012,12 @@ int Uninstall(bool quiet)
     wchar_t tmp[MAX_PATH] = {};
     if (GetTempPathW(MAX_PATH, tmp))
         DeleteTree(std::wstring(tmp) + L"RTShell_search");
+    StartExplorerIfMissing();
 
     if (!quiet &&
         MessageBoxW(nullptr,
-                    L"RTShell has been removed.\r\n\r\nRestart Windows now to finish? (Explorer and "
-                    L"the sign-in screen release the remaining files at restart.)",
+                    L"RTShell has been removed and Explorer was restarted.\r\n\r\nRestart Windows now to finish? (The "
+                    L"sign-in screen releases the remaining files at restart.)",
                     L"RTShell", MB_YESNO | MB_ICONINFORMATION) == IDYES)
     {
         HANDLE tok = nullptr;

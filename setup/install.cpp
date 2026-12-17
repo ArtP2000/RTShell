@@ -571,6 +571,38 @@ static void PatchAdml(const std::wstring& path)
     WriteBytes(path, s);
 }
 
+// language we dont ship: keep our english adml but take every string windows already has translated
+// (same string ids in the 8.1 original), so gpedit isnt half english on a polish system
+static bool MergeLocalizedAdml(const std::string& ours, const std::string& orig, std::string* out)
+{
+    *out = ours;
+    bool any = false;
+    size_t pos = 0;
+    while ((pos = out->find("<string id=\"", pos)) != std::string::npos)
+    {
+        const size_t idBeg = pos + 12, idEnd = out->find('"', idBeg);
+        const size_t tBeg = out->find('>', idEnd), tEnd = out->find("</string>", idEnd);
+        if (idEnd == std::string::npos || tBeg == std::string::npos || tEnd == std::string::npos || tBeg > tEnd)
+            break;
+        const std::string key = "<string id=\"" + out->substr(idBeg, idEnd - idBeg) + "\"";
+        const size_t o = orig.find(key);
+        size_t next = tEnd;
+        if (o != std::string::npos)
+        {
+            const size_t ob = orig.find('>', o), oe = orig.find("</string>", o);
+            if (ob != std::string::npos && oe != std::string::npos && ob < oe)
+            {
+                const std::string t = orig.substr(ob + 1, oe - ob - 1);
+                out->replace(tBeg + 1, tEnd - tBeg - 1, t);
+                next = tBeg + 1 + t.size();
+                any = true;
+            }
+        }
+        pos = next;
+    }
+    return any;
+}
+
 // gpedit templates: startmenu.admx + adml for every language PolicyDefinitions has (ours or english,
 // the old strings wouldnt match the new admx). originals go to ProgramData\RTShell\backup
 static void InstallPolicyTemplates(const std::wstring& dir, bool on, std::wstring* log)
@@ -628,7 +660,20 @@ static void InstallPolicyTemplates(const std::wstring& dir, bool on, std::wstrin
                 if (!_wcsicmp(o.c_str(), lang.c_str()))
                     from = src + L"\\" + o + L"\\startmenu.adml";
             if (from.empty() || !PathFileExistsW(from.c_str()))
+            {
                 from = src + L"\\en-US\\startmenu.adml";
+                // original of this language: our backup if an earlier install already replaced it
+                std::wstring orig = bak + L"\\" + lang + L"\\startmenu.adml";
+                if (!PathFileExistsW(orig.c_str()))
+                    orig = pol + L"\\" + lang + L"\\startmenu.adml";
+                std::string en, loc, merged;
+                if (ReadBytes(from, &en) && ReadBytes(orig, &loc) && MergeLocalizedAdml(en, loc, &merged))
+                {
+                    const std::wstring tmp = src + L"\\merged-" + lang + L".adml";
+                    if (WriteBytes(tmp, merged))
+                        from = tmp;
+                }
+            }
             if (!PathFileExistsW(from.c_str()))
                 continue;
             if (rt::ReplaceProtectedFile(pol + L"\\" + lang + L"\\startmenu.adml", from,
@@ -674,10 +719,14 @@ bool InstallFrom(const std::wstring& payloadAssetsDir, const std::wstring& binar
     // 3) registry
     rt::RegWriteString(HKEY_LOCAL_MACHINE, rt::kRTShellKey, L"InstallDir", dir);
     Appendf(log, L"  HKLM\\SOFTWARE\\RTShell\\InstallDir set");
-    // new stamp = every user gets the rt default menu layout once (dll/feature_defaultlayout.cpp)
-    rt::RegWriteDword(HKEY_LOCAL_MACHINE, rt::kRTShellKey, L"DefaultLayoutStamp",
-                      (DWORD)(GetTickCount64() ^ GetCurrentProcessId()) | 1);
-    Appendf(log, L"  default Start menu layout scheduled");
+    // stamp is informational now, the dll applies the default layout only when the menu tile store doesnt exist yet
+    DWORD oldStamp = 0;
+    if (!rt::RegReadDword(HKEY_LOCAL_MACHINE, rt::kRTShellKey, L"DefaultLayoutStamp", &oldStamp) || !oldStamp)
+    {
+        rt::RegWriteDword(HKEY_LOCAL_MACHINE, rt::kRTShellKey, L"DefaultLayoutStamp",
+                          (DWORD)(GetTickCount64() ^ GetCurrentProcessId()) | 1);
+        Appendf(log, L"  default Start menu layout scheduled");
+    }
     rt::RegWriteDword(HKEY_LOCAL_MACHINE, rt::kRTShellKey, L"ColorSync", opts.colorSync ? 1 : 0);
     rt::RegWriteDword(HKEY_LOCAL_MACHINE, rt::kRTShellKey, L"ColorSyncAccent",
                       opts.colorSync && opts.colorSyncAccent ? 1 : 0);

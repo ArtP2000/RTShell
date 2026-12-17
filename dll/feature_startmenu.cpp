@@ -759,6 +759,7 @@ Element_SetInt_t pfnElement_SetFontSize = nullptr;
 Element_SetInt_t pfnElement_SetFontWeight = nullptr;
 Element_SetInt_t pfnElement_SetFontStyle = nullptr;
 Element_SetFontFace_t pfnElement_SetFontFace = nullptr;
+Element_SetFontFace_t pfnElement_SetFont = nullptr;  // whole "size;weight;style;face" string, parsed like markup
 Element_SetClass_t pfnElement_SetClass = nullptr;
 Element_GetChildren_t pfnElement_GetChildren = nullptr;
 Value_Release_t pfnValue_Release = nullptr;
@@ -941,41 +942,19 @@ int DuiFontWeight(const wchar_t* w)
 
 void ApplyRtNameFont(void* displayName, int scale)
 {
-    if (!g_twinuiMui || !displayName || !pfnElement_SetFontSize)
+    (void)scale;
+    if (!displayName || !pfnElement_SetFont)
         return;
-    wchar_t spec[128] = {};
-    if (LoadStringW(g_twinuiMui, 12001, spec, ARRAYSIZE(spec)) <= 0 &&
-        LoadStringW(g_twinuiMui, 12002, spec, ARRAYSIZE(spec)) <= 0)
-        return;
-    // size;weight;style;face
-    std::wstring field[4];
-    int f = 0;
-    for (const wchar_t* c = spec; *c && f < 4; ++c)
-    {
-        if (*c == L';')
-            ++f;
-        else
-            field[f] += *c;
-    }
-    const int size = _wtoi(field[0].c_str());
-    if (size <= 0)
-        return;
-    const int px = size * (scale > 0 ? scale : 100) / 100;
-    const int weight = DuiFontWeight(field[1].c_str());
-    const bool italic = _wcsicmp(field[2].c_str(), L"Italic") == 0;
-
-    const HRESULT hrSize = pfnElement_SetFontSize(displayName RT_EDX_ARG, -px);  // negative = px
-    if (weight && pfnElement_SetFontWeight)
-        pfnElement_SetFontWeight(displayName RT_EDX_ARG, weight);
-    if (pfnElement_SetFontStyle)
-        pfnElement_SetFontStyle(displayName RT_EDX_ARG, italic ? 1 /*FS_Italic*/ : 0 /*FS_None*/);
-    if (!field[3].empty() && pfnElement_SetFontFace)
-        pfnElement_SetFontFace(displayName RT_EDX_ARG, field[3].c_str());
-
-    static volatile LONG s_logged = 0;
-    if (InterlockedIncrement(&s_logged) <= 3)
-        rt::Log(L"AdjustName: RT name font '%s' -> %dpx weight=%d face='%s' hr=0x%08X", spec, px,
-                weight, field[3].c_str(), (unsigned)hrSize);
+    // rt sets no font here: CImmersiveSystemTile::_Initialize puts class "StartMenu" on the tile tree and
+    // twinui's markup gives the name resstr(12016) = "11;Semilight;None;Segoe UI". x64's mui has no 12016 so
+    // that markup font never comes through, hand the same string to dui's own font parser (pixel-identical to rt)
+    wchar_t menuSpec[128] = {};
+    if (!g_twinuiMui || LoadStringW(g_twinuiMui, 12016, menuSpec, ARRAYSIZE(menuSpec)) <= 0)
+        lstrcpynW(menuSpec, L"11;Semilight;None;Segoe UI", ARRAYSIZE(menuSpec));
+    const HRESULT hr = pfnElement_SetFont(displayName RT_EDX_ARG, menuSpec);
+    static volatile LONG s_n = 0;
+    if (InterlockedIncrement(&s_n) <= 3)
+        rt::Log(L"AdjustName: RT name font '%s' hr=0x%08X", menuSpec, (unsigned)hr);
 }
 
 using AdjustName_t = void(RT_THISCALL*)(void* RT_EDX);
@@ -1535,6 +1514,7 @@ void InstallWindhawkFunctionalHooks(HMODULE explorer, HMODULE twinui)
         (Element_SetInt_t)FindExportPrefix(dui, "?SetFontStyle@Element@DirectUI@@");
     pfnElement_SetFontFace =
         (Element_SetFontFace_t)FindExportPrefix(dui, "?SetFontFace@Element@DirectUI@@");
+    pfnElement_SetFont = (Element_SetFontFace_t)FindExportPrefix(dui, "?SetFont@Element@DirectUI@@");
 #ifdef RTSHELL_X86
     void* createEl = FindExportPrefix(dui, "?CreateElement@DUIXmlParser@DirectUI@@", "PAK");
 #else
@@ -1740,6 +1720,162 @@ void StripRunAsUser(HMENU m, HWND owner)
     }
 }
 
+
+// rt's recent list menu is open / pin to start / pin to taskbar / uninstall / remove from this list.
+// x64 gives it the full all apps verb set. the recent one is the one where the last item
+// (remove from list) hangs below a separator, all apps menus end with the pin items
+bool IsSeparator(HMENU m, int pos)
+{
+    MENUITEMINFOW mi = {sizeof(mi)};
+    mi.fMask = MIIM_FTYPE;
+    return GetMenuItemInfoW(m, pos, TRUE, &mi) && (mi.fType & MFT_SEPARATOR);
+}
+
+void TrimRecentMenu(HMENU m, HWND owner)
+{
+    if (!m || !(IsInStartMenuWindow(owner) || CursorInStartMenu()))
+        return;
+    int n = GetMenuItemCount(m);
+    if (n < 4 || IsSeparator(m, n - 1) || !IsSeparator(m, n - 2))
+        return;
+    // twinui: open file location, open new window, run as admin / different user. uninstall stays, rt has it
+    std::vector<std::wstring> texts;
+    for (HMODULE mod : {GetModuleHandleW(L"twinui.dll"), (HMODULE)g_twinuiMui})
+        for (UINT id : {8505u, 8509u, 8504u, 8503u, 8502u, 8558u})
+        {
+            wchar_t buf[128] = {};
+            if (mod && LoadStringW(mod, id, buf, ARRAYSIZE(buf)) > 0)
+                texts.push_back(buf);
+        }
+    for (int i = n - 1; i >= 0; --i)
+    {
+        wchar_t t[128] = {};
+        if (GetMenuStringW(m, i, t, ARRAYSIZE(t), MF_BYPOSITION) <= 0)
+            continue;
+        for (const auto& r : texts)
+            if (SameMenuText(t, r.c_str()))
+            {
+                DeleteMenu(m, i, MF_BYPOSITION);
+                break;
+            }
+    }
+    // separators left at the start / end / doubled
+    for (int i = GetMenuItemCount(m) - 1; i >= 0; --i)
+        if (IsSeparator(m, i) && (i == 0 || i == GetMenuItemCount(m) - 1 || IsSeparator(m, i - 1)))
+            DeleteMenu(m, i, MF_BYPOSITION);
+    rt::Log(L"Start menu: trimmed recent list menu");
+}
+
+// rt shows the uac shield next to run as administrator in the item menus, x64 doesnt draw it
+// (shell32 only hands out the shield for verbs it knows). explorer reads every item with
+// GetMenuItemInfoW when it turns the menu into its owner drawn one, so put the shield in there
+HBITMAP g_shieldBmp = nullptr;
+std::vector<std::wstring> g_runAsTexts;
+bool g_runAsTextsLoaded = false;
+
+HBITMAP MakeShieldBitmap()
+{
+    // same layout as SHSTOCKICONINFO, loaded by hand so the old sdk headers dont matter
+    struct StockIconInfo
+    {
+        DWORD cbSize;
+        HICON hIcon;
+        int iSysImageIndex;
+        int iIcon;
+        WCHAR szPath[MAX_PATH];
+    } si = {sizeof(si)};
+    using GetStock_t = HRESULT(WINAPI*)(int, UINT, StockIconInfo*);
+    GetStock_t getStock = (GetStock_t)GetProcAddress(GetModuleHandleW(L"shell32.dll"), "SHGetStockIconInfo");
+    const int kShield = 77;           // SIID_SHIELD
+    const UINT kIconSmall = 0x101;    // SHGSI_ICON | SHGSI_SMALLICON
+    if (!getStock || FAILED(getStock(kShield, kIconSmall, &si)) || !si.hIcon)
+        return nullptr;
+    HBITMAP out = nullptr;
+    ICONINFO ii = {};
+    if (GetIconInfo(si.hIcon, &ii))
+    {
+        BITMAP bm = {};
+        if (ii.hbmColor && GetObject(ii.hbmColor, sizeof(bm), &bm) && bm.bmWidth > 0 && bm.bmHeight > 0)
+        {
+            const int w = bm.bmWidth, h = bm.bmHeight;
+            BITMAPINFO bi = {};
+            bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+            bi.bmiHeader.biWidth = w;
+            bi.bmiHeader.biHeight = -h;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            void* bits = nullptr;
+            HDC dc = GetDC(nullptr);
+            out = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+            if (out && bits && GetDIBits(dc, ii.hbmColor, 0, h, bits, &bi, DIB_RGB_COLORS))
+            {
+                // premultiply, menus want pargb
+                DWORD* px = (DWORD*)bits;
+                for (int i = 0; i < w * h; ++i)
+                {
+                    const DWORD c = px[i], a = c >> 24;
+                    px[i] = (a << 24) | ((((c >> 16) & 0xff) * a / 255) << 16) |
+                            ((((c >> 8) & 0xff) * a / 255) << 8) | ((c & 0xff) * a / 255);
+                }
+            }
+            else if (out)
+            {
+                DeleteObject(out);
+                out = nullptr;
+            }
+            ReleaseDC(nullptr, dc);
+        }
+        if (ii.hbmColor)
+            DeleteObject(ii.hbmColor);
+        if (ii.hbmMask)
+            DeleteObject(ii.hbmMask);
+    }
+    DestroyIcon(si.hIcon);
+    return out;
+}
+
+bool IsRunAsText(const wchar_t* t)
+{
+    if (!g_runAsTextsLoaded)
+    {
+        for (HMODULE mod : {GetModuleHandleW(L"twinui.dll"), (HMODULE)g_twinuiMui})
+            for (UINT id : {8504u, 8503u})  // twinui "Run as administrator"
+            {
+                wchar_t buf[128] = {};
+                if (mod && LoadStringW(mod, id, buf, ARRAYSIZE(buf)) > 0)
+                    g_runAsTexts.push_back(buf);
+            }
+        g_runAsTextsLoaded = true;
+    }
+    for (const auto& r : g_runAsTexts)
+        if (SameMenuText(t, r.c_str()))
+            return true;
+    return false;
+}
+
+using GetMenuItemInfoW_t = BOOL(WINAPI*)(HMENU, UINT, BOOL, LPMENUITEMINFOW);
+GetMenuItemInfoW_t pOrigGetMenuItemInfoW = nullptr;
+BOOL WINAPI Hook_GetMenuItemInfoW(HMENU m, UINT item, BOOL byPos, LPMENUITEMINFOW mii)
+{
+    const BOOL ok = pOrigGetMenuItemInfoW(m, item, byPos, mii);
+    if (!ok || !mii || !(mii->fMask & MIIM_BITMAP) || mii->hbmpItem || !StartOn())
+        return ok;
+    wchar_t t[128] = {};
+    if (GetMenuStringW(m, item, t, ARRAYSIZE(t), byPos ? MF_BYPOSITION : MF_BYCOMMAND) <= 0 || !IsRunAsText(t))
+        return ok;
+    if (!g_shieldBmp)
+    {
+        HBITMAP b = MakeShieldBitmap();
+        if (b && InterlockedCompareExchangePointer((void* volatile*)&g_shieldBmp, b, nullptr))
+            DeleteObject(b);
+        if (g_shieldBmp)
+            rt::Log(L"Start menu: shield bitmap ready");
+    }
+    if (g_shieldBmp)
+        mii->hbmpItem = g_shieldBmp;
+    return ok;
+}
+
 using TrackPopupMenuEx_t = BOOL(WINAPI*)(HMENU, UINT, int, int, HWND, LPTPMPARAMS);
 TrackPopupMenuEx_t pOrigTrackPopupMenuEx = nullptr;
 BOOL WINAPI Hook_TrackPopupMenuEx(HMENU m, UINT f, int x, int y, HWND w, LPTPMPARAMS prm)
@@ -1751,7 +1887,10 @@ BOOL WINAPI Hook_TrackPopupMenuEx(HMENU m, UINT f, int x, int y, HWND w, LPTPMPA
         return 0;
     }
     if (StartOn())
+    {
         StripRunAsUser(m, w);
+        TrimRecentMenu(m, w);
+    }
     return pOrigTrackPopupMenuEx(m, f, x, y, w, prm);
 }
 
@@ -1766,7 +1905,10 @@ BOOL WINAPI Hook_TrackPopupMenu(HMENU m, UINT f, int x, int y, int res, HWND w, 
         return 0;
     }
     if (StartOn())
+    {
         StripRunAsUser(m, w);
+        TrimRecentMenu(m, w);
+    }
     return pOrigTrackPopupMenu(m, f, x, y, res, w, r);
 }
 
@@ -1822,6 +1964,8 @@ void HookStartOptionApis()
             rt::Hook(p, (void*)Hook_TrackPopupMenuEx, (void**)&pOrigTrackPopupMenuEx);
         if (void* p = (void*)GetProcAddress(u, "TrackPopupMenu"))
             rt::Hook(p, (void*)Hook_TrackPopupMenu, (void**)&pOrigTrackPopupMenu);
+        if (void* p = (void*)GetProcAddress(u, "GetMenuItemInfoW"))
+            rt::Hook(p, (void*)Hook_GetMenuItemInfoW, (void**)&pOrigGetMenuItemInfoW);
         if (void* p = (void*)GetProcAddress(u, "SystemParametersInfoW"))
             rt::Hook(p, (void*)Hook_SystemParametersInfoW, (void**)&pOrigSpiW);
     }

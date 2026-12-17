@@ -137,14 +137,19 @@ void ReloadImmersiveColors()
 bool g_snap = false;   // legacy winaero cs mode: nearest of the 341 start colors
 bool g_accent = true;  // also set the accent color
 
+// 1:1 what rt's themecpl.dll (17904, +0x2F900) does in menu mode after the window colour changes:
+// menu = window colour with lightness capped at 35%, accent = menu with lightness +15% (wrapping at 240),
+// hue and saturation kept as they are (so grey stays grey)
 void RtColorsFromWindow(DWORD window, COLORREF* accent, COLORREF* menu)
 {
     const COLORREF w = RGB((window >> 16) & 0xFF, (window >> 8) & 0xFF, window & 0xFF);
     WORD h = 0, l = 0, s = 0;
     ColorRGBToHLS(w, &h, &l, &s);
-    const WORD sat = (WORD)((s + 480) / 3);
-    *accent = ColorHLSToRGB(h, 120, sat);
-    *menu = ColorHLSToRGB(h, 84, sat);
+    if (MulDiv(l, 100, 240) > 35)
+        l = (WORD)MulDiv(35, 240, 100);
+    *menu = ColorHLSToRGB(h, l, s);
+    ColorRGBToHLS(*menu, &h, &l, &s);
+    *accent = ColorHLSToRGB(h, (WORD)((l + MulDiv(15, 240, 100)) % 240), s);
 }
 
 DWORD ColorrefToAbgr(COLORREF c)  // the 8.1 StartColor/AccentColor format
@@ -180,13 +185,242 @@ bool RemoveOurOverride(const wchar_t* value, const wchar_t* memo)
     return changed;
 }
 
+// rt: once the user picks a colour by hand, auto colour for the menu stays off until the pc restarts,
+// even if they switch back to automatic. remember it per boot (boot time in minutes, explorer restarts keep it)
+const wchar_t kPausedBoot[] = L"ColorSyncPausedBoot";
+int g_lastAuto = -1;
+
+DWORD BootMinutes()
+{
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    const ULONGLONG now = ((ULONGLONG)ft.dwHighDateTime << 32 | ft.dwLowDateTime) / 10000;  // ms
+    return (DWORD)((now - GetTickCount64()) / 60000);
+}
+
+bool PausedThisBoot()
+{
+    DWORD b = 0;
+    if (!rt::RegReadDword(HKEY_CURRENT_USER, rt::kRTShellKey, kPausedBoot, &b))
+        return false;
+    const DWORD cur = BootMinutes();
+    if (b + 2 >= cur && b <= cur + 2)  // clock drift
+        return true;
+    rt::RegDeleteValue(HKEY_CURRENT_USER, rt::kRTShellKey, kPausedBoot);  // older boot
+    return false;
+}
+
+// session colour section (start, accent as abgr), what every app's uxtheme draws metro from.
+// not activated = read-only for the user, the service hands us a writable handle (see host GiveColorSection)
+DWORD* g_colorView = nullptr;
+
+DWORD* ColorSection()
+{
+    if (g_colorView)
+        return g_colorView;
+    wchar_t v[40];
+    swprintf_s(v, L"ColorSection_%lu", GetCurrentProcessId());
+    const std::wstring sub = std::wstring(rt::kRTShellKey) + L"\\Runtime";
+    ULONGLONG h = 0;
+    DWORD sz = sizeof(h);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, sub.c_str(), v, RRF_RT_REG_QWORD, nullptr, &h, &sz) != ERROR_SUCCESS || !h)
+        return nullptr;
+    g_colorView = (DWORD*)MapViewOfFile((HANDLE)(ULONG_PTR)h, FILE_MAP_WRITE, 0, 0, 8);
+    rt::Log(L"ColorSync: session colour section %s", g_colorView ? L"writable" : L"map failed");
+    return g_colorView;
+}
+
+// the colours go into the session section (start, accent) and every app gets told. if someone else's
+// broadcast makes the default come back anyway, put ours back quietly
+HWND g_hwnd = nullptr;
+DWORD g_wantStart = 0, g_wantAccent = 0;  // what rtshell last put in the session colours
+bool g_haveWant = false;
+bool g_selfNotify = false;
+
+void NotifyExplorer()
+{
+    // with the colour check open in explorer nothing puts the purple back anymore, so tell every app like rt
+    g_selfNotify = true;
+    DWORD_PTR r;
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"ImmersiveColorSet", SMTO_ABORTIFHUNG, 2000, &r);
+    g_selfNotify = false;
+}
+
+// true if the section changed
+bool PutSessionColors(DWORD start, DWORD accent, bool setAccent)
+{
+    DWORD* c = ColorSection();
+    if (c && !setAccent)
+        accent = c[1];
+    g_wantStart = start;
+    g_wantAccent = accent;
+    g_haveWant = c != nullptr;
+    if (!c || (c[0] == start && c[1] == accent))
+        return false;
+    c[0] = start;
+    c[1] = accent;
+    ReloadImmersiveColors();
+    NotifyExplorer();
+    if (g_hwnd)
+        SetTimer(g_hwnd, 2 /*kTimerGuard*/, 600, nullptr);  // see if it got reset anyway
+    return true;
+}
+
+// the default came back after someone else's broadcast
+void ReassertSessionColors()
+{
+    DWORD* c = ColorSection();
+    if (!c || !g_haveWant || (c[0] == g_wantStart && c[1] == g_wantAccent))
+        return;
+    // if it keeps getting reset on its own, dont turn it into a blinking fight
+    static DWORD windowStart = 0, count = 0;
+    const DWORD now = GetTickCount();
+    if (now - windowStart > 10000)
+    {
+        windowStart = now;
+        count = 0;
+    }
+    if (++count > 3)
+    {
+        if (count == 4)
+            rt::Log(L"ColorSync: session colours keep getting reset (to %08X), giving up for now", c[0]);
+        return;
+    }
+    c[0] = g_wantStart;
+    c[1] = g_wantAccent;
+    ReloadImmersiveColors();
+    NotifyExplorer();
+    static volatile LONG s_n = 0;
+    if (InterlockedIncrement(&s_n) <= 10)
+        rt::Log(L"ColorSync: session colours were reset to the locked default, put back quietly");
+}
+
+
+// the real lock (probe26): uxtheme's "is this colour pair allowed" (18835 +0x25B88) asks
+// SLIsWindowsGenuineLocal, and when not genuine only the 50 stock start/accent pairs pass, anything else is
+// swapped for the default purple. explorer holds the session colour section with full access, so its xaml
+// reload kept writing that purple back over ours. rt lets the menu colour through in menu mode, so here:
+// menu on = our wallpaper colour is allowed (only in explorer, the stock dialogs stay locked)
+// only the colour rtshell itself made from the wallpaper gets through, a colour picked by hand (the colour
+// page runs inside explorer too) stays locked like on rt without activation
+using ColorAllowed_t = bool (*)(const DWORD* pref);
+ColorAllowed_t g_colorAllowedOrig = nullptr;
+bool Hook_ColorAllowed(const DWORD* pref)
+{
+    if (g_colorAllowedOrig(pref))
+        return true;
+    return pref && g_haveWant && rt::IsStartMenuEnabled() && pref[0] == g_wantStart && pref[1] == g_wantAccent;
+}
+
+void HookColorGate()
+{
+#ifndef RTSHELL_X86
+    BYTE* ux = (BYTE*)GetModuleHandleW(L"uxtheme.dll");
+    static const BYTE kSig[] = {0xFF, 0xF3, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x48, 0x8D, 0x4C, 0x24, 0x38, 0xFF, 0x15};
+    if (!ux || memcmp(ux + 0x25B88, kSig, sizeof(kSig)))
+    {
+        rt::Log(L"ColorSync: uxtheme colour check not the 18835 one, left alone");
+        return;
+    }
+    rt::Log(L"ColorSync: uxtheme genuine colour check hook ok=%d",
+            rt::Hook(ux + 0x25B88, (void*)Hook_ColorAllowed, (void**)&g_colorAllowedOrig) ? 1 : 0);
+#else
+    rt::Log(L"ColorSync: uxtheme colour check not done for x86");
+#endif
+}
+
+// activated = the user may write the session colour section himself (that's exactly what windows locks
+// when not activated). rt then takes any window colour for the menu, not only the wallpaper one
+bool Activated()
+{
+    // same question uxtheme asks before it lets a colour through
+    using IsGenuine_t = HRESULT(WINAPI*)(DWORD*);
+    static IsGenuine_t isGenuine = nullptr;
+    static bool resolved = false;
+    if (!resolved)
+    {
+        resolved = true;
+        if (HMODULE slc = LoadLibraryW(L"slc.dll"))
+            isGenuine = (IsGenuine_t)GetProcAddress(slc, "SLIsWindowsGenuineLocal");
+    }
+    DWORD state = 1;
+    if (isGenuine && SUCCEEDED(isGenuine(&state)))
+        return state == 0;  // SL_GEN_STATE_IS_GENUINE
+    HANDLE h = OpenFileMappingW(FILE_MAP_WRITE, FALSE, L"Local\\SessionImmersiveColorPreference");
+    if (!h)
+        return false;
+    CloseHandle(h);
+    return true;
+}
+
+// not activated: only a colour that came from a new wallpaper counts. the colour page previews any tile live
+// (dwm colour changes, AutoColorization still 1 until you save), that must not reach the menu
+ULONGLONG WallpaperSig()
+{
+    ULONGLONG h = 1469598103934665603ull;
+    auto mix = [&](const void* p, size_t n) {
+        for (size_t i = 0; i < n; i++)
+            h = (h ^ ((const BYTE*)p)[i]) * 1099511628211ull;
+    };
+    const std::wstring wp = rt::RegReadString(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"Wallpaper");
+    mix(wp.c_str(), wp.size() * sizeof(wchar_t));
+    BYTE cache[1024];
+    DWORD sz = sizeof(cache);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"TranscodedImageCache", RRF_RT_REG_BINARY, nullptr,
+                     cache, &sz) == ERROR_SUCCESS)
+        mix(cache, sz);
+    wchar_t path[MAX_PATH];
+    if (ExpandEnvironmentStringsW(L"%APPDATA%\\Microsoft\\Windows\\Themes\\TranscodedWallpaper", path, MAX_PATH))
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fa = {};
+        if (GetFileAttributesExW(path, GetFileExInfoStandard, &fa))
+        {
+            mix(&fa.ftLastWriteTime, sizeof(fa.ftLastWriteTime));
+            mix(&fa.nFileSizeLow, sizeof(fa.nFileSizeLow));
+        }
+    }
+    return h;
+}
+ULONGLONG g_acceptedSig = 0;
+DWORD g_acceptedWindow = 0;
+bool g_haveAccepted = false;
+
 void SyncColors(const wchar_t* why)
 {
     if (!rt::IsStartMenuEnabled())
         return;
+    const bool activated = Activated();
+    const bool autoNow = AutoColorization();
+    if (!activated && g_lastAuto == 1 && !autoNow && !PausedThisBoot())
+    {
+        rt::RegWriteDword(HKEY_CURRENT_USER, rt::kRTShellKey, kPausedBoot, BootMinutes());
+        rt::Log(L"ColorSync: colour picked by hand, auto menu colour off until restart");
+    }
+    g_lastAuto = autoNow ? 1 : 0;
     DWORD window = 0;
     if (!GetWindowColor(&window))
         return;
+    if (!activated)
+    {
+        // a colour without a wallpaper change = picked/previewed by hand, stays on the last wallpaper one
+        const ULONGLONG sig = WallpaperSig();
+        if (!g_haveAccepted || sig != g_acceptedSig)
+        {
+            g_haveAccepted = true;
+            g_acceptedSig = sig;
+            g_acceptedWindow = window;
+        }
+        else if (window != g_acceptedWindow)
+        {
+            static volatile LONG s_n = 0;
+            if (InterlockedIncrement(&s_n) <= 10)
+                rt::Log(L"ColorSync: window colour 0x%08X without a new wallpaper (picked by hand), not activated - menu keeps 0x%08X",
+                        window, g_acceptedWindow);
+            if (g_hwnd)
+                SetTimer(g_hwnd, 3 /*kTimerLate*/, 2000, nullptr);  // in case the wallpaper bits land a bit later
+            window = g_acceptedWindow;
+        }
+    }
 
     COLORREF accent = 0, menu = 0;
     if (g_snap)
@@ -208,8 +442,8 @@ void SyncColors(const wchar_t* why)
     if (g_accent)
         put(L"AccentColorMenu", accent);
 
-    // what the x64 shell actually draws from - only in automatic colour mode
-    const bool autoColor = AutoColorization();
+    // what the x64 shell actually draws from - only in automatic colour mode, and not after a manual pick this boot
+    const bool autoColor = activated || (autoNow && !PausedThisBoot());
     if (autoColor)
     {
         put(L"StartColor", ColorrefToAbgr(menu));
@@ -227,6 +461,18 @@ void SyncColors(const wchar_t* why)
         changed |= RemoveOurOverride(L"AccentColor", kWroteAccent);
     }
 
+    // like rt in menu mode: the colour goes to every app, activated or not
+    if (autoColor && PutSessionColors(ColorrefToAbgr(menu), ColorrefToAbgr(accent), g_accent))
+        changed = true;
+    if (!autoColor && g_haveWant)
+    {
+        // auto off (picked by hand, not activated): let uxtheme put its own locked colour back
+        g_haveWant = false;
+        ReloadImmersiveColors();
+        NotifyExplorer();
+        rt::Log(L"ColorSync: auto colour off, session colours handed back to windows");
+    }
+
     if (changed)
     {
         rt::Log(L"ColorSync (%s): window 0x%08X auto=%d -> menu %06X, accent %06X", why, window,
@@ -237,8 +483,8 @@ void SyncColors(const wchar_t* why)
 
 const wchar_t kWndClass[] = L"RTShellAeroToStartColor";
 const UINT_PTR kTimerSync = 1;
+const UINT_PTR kTimerGuard = 2;
 const UINT kMsgSyncNow = WM_APP + 1;
-HWND g_hwnd = nullptr;
 HANDLE g_thread = nullptr;
 HANDLE g_ready = nullptr;
 HANDLE g_instanceMutex = nullptr;
@@ -247,8 +493,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch (msg)
     {
+    case WM_SETTINGCHANGE:
+        if (g_selfNotify)
+            return 0;  // our own nudge
+        if (lParam && !IsBadReadPtr((const void*)lParam, 2) && !lstrcmpiW((const wchar_t*)lParam, L"ImmersiveColorSet"))
+        {
+            SetTimer(hwnd, kTimerGuard, 150, nullptr);  // someone else touched immersive colours
+            return 0;
+        }
+        SetTimer(hwnd, kTimerSync, 400, nullptr);  // "automatic" color switched on/off
+        return 0;
     case WM_DWMCOLORIZATIONCOLORCHANGED:
-    case WM_SETTINGCHANGE:  //  "automatic" color switched on/off
         SetTimer(hwnd, kTimerSync, 400, nullptr);
         return 0;
     case WM_TIMER:
@@ -256,6 +511,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
             KillTimer(hwnd, kTimerSync);
             SyncColors(L"color changed");
+        }
+        else if (wParam == 3)
+        {
+            KillTimer(hwnd, 3);
+            SyncColors(L"late wallpaper check");
+        }
+        else if (wParam == kTimerGuard)
+        {
+            KillTimer(hwnd, kTimerGuard);
+            ReassertSessionColors();
         }
         return 0;
     case kMsgSyncNow:
@@ -266,6 +531,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
     case WM_DESTROY:
         KillTimer(hwnd, kTimerSync);
+        KillTimer(hwnd, kTimerGuard);
+        KillTimer(hwnd, 3);
         PostQuitMessage(0);
         return 0;
     }
@@ -293,6 +560,7 @@ DWORD WINAPI WindowThread(LPVOID)
         return 0;
     }
     PostMessageW(g_hwnd, kMsgSyncNow, 0, 0);
+    SetTimer(g_hwnd, kTimerSync, 8000, nullptr);  // again once the service handed over the colour section
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0)
@@ -321,6 +589,7 @@ bool Feature_ColorSync_Init()
         return true;
     }
     g_accent = FeatureEnabled(L"ColorSyncAccent");
+    HookColorGate();
     DWORD snap = 0; 
     if (RegReadDword(HKEY_CURRENT_USER, kRTShellKey, L"ColorSyncSnap", &snap))
         g_snap = snap != 0;

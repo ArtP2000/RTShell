@@ -282,7 +282,7 @@ void HookLayoutXml()
         CoUninitialize();
 }
 
-// new install: drop the menu store so windows rebuilds it from the default layout (= ours)
+// not used anymore: the store is only ever made fresh (no file = first run), an existing one is never dropped
 void ResetMenuStore(const std::wstring& dir)
 {
     for (const wchar_t* suffix : {L"", L".bak"})
@@ -307,8 +307,8 @@ bool Feature_MenuStore_Init(HMODULE self, bool resetToDefault)
         return true;
     (void)self;
     const std::wstring dir = StoreFolder();
-    if (resetToDefault && !dir.empty())
-        ResetMenuStore(dir);
+    (void)resetToDefault;  // no store yet = windows builds it from the default layout (ours) by itself
+    (void)&ResetMenuStore;
     HookLayoutXml();
 
     HMODULE nt = GetModuleHandleW(L"ntdll.dll");
