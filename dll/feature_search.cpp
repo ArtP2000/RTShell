@@ -1914,6 +1914,68 @@ static HRESULT HookSaGet(void* self, void* a2, void* a3, void* a4, ULONG_PTR a5,
     return hr;
 }
 
+// hit highlight goes through windows.data.text SemanticTextQuery::Find over the whole row text, so the fixed
+// words lit up too ("all" in "show all results"). find gets a copy with the fixed part blanked out, same length,
+// so the segments it hands back still point at the right spot. only the query lights up, like on rt
+typedef HRESULT(STDMETHODCALLTYPE* StqFindFn)(void*, void*, void**);
+static StqFindFn g_stqFindOrig;
+static HRESULT STDMETHODCALLTYPE HookStqFind(void* self, void* content, void** out)
+{
+    using GRB = PCWSTR(WINAPI*)(void*, UINT32*);
+    using WCS = HRESULT(WINAPI*)(PCWSTR, UINT32, void**);
+    using WDS = HRESULT(WINAPI*)(void*);
+    static GRB grb = (GRB)GetProcAddress(GetModuleHandleW(L"combase.dll"), "WindowsGetStringRawBuffer");
+    static WCS wcs = (WCS)GetProcAddress(GetModuleHandleW(L"combase.dll"), "WindowsCreateString");
+    static WDS wds = (WDS)GetProcAddress(GetModuleHandleW(L"combase.dll"), "WindowsDeleteString");
+    UINT32 n = 0;
+    const wchar_t* t = (grb && content) ? grb(content, &n) : nullptr;
+    if (t && n && t[0] == L'\u200B' && wcs && wds)
+    {
+        const std::wstring row = SaRowText(L"\x01");
+        const size_t at = row.find(L'\x01');
+        const std::wstring pre = row.substr(0, at), suf = row.substr(at + 1);
+        if (n >= pre.size() + suf.size() && !wcsncmp(t, pre.c_str(), pre.size()) &&
+            !wcsncmp(t + n - suf.size(), suf.c_str(), suf.size()))
+        {
+            std::wstring m(t, n);
+            for (size_t i = 0; i < pre.size(); i++)
+                m[i] = L' ';
+            for (size_t i = n - suf.size(); i < n; i++)
+                m[i] = L' ';
+            void* h = nullptr;
+            if (SUCCEEDED(wcs(m.c_str(), n, &h)))
+            {
+                const HRESULT hr = g_stqFindOrig(self, h, out);
+                wds(h);
+                return hr;
+            }
+        }
+    }
+    return g_stqFindOrig(self, content, out);
+}
+
+// the highlight helper keeps its SemanticTextQuery at +0x20, swap Find in its vtable the first time round
+typedef HRESULT (*SaHiFn)(void*, void*, void*, void*);
+static SaHiFn g_saHiOrig;
+static HRESULT HookSaHi(void* self, void* a2, void* a3, void* a4)
+{
+    static volatile LONG s_done = 0;
+    void* q = self && !IsBadReadPtr((BYTE*)self + 0x20, 8) ? *(void**)((BYTE*)self + 0x20) : nullptr;
+    if (q && !IsBadReadPtr(q, 8) && InterlockedCompareExchange(&s_done, 1, 0) == 0)
+    {
+        void** vt = *(void***)q;
+        DWORD old = 0;
+        if (!IsBadReadPtr(vt, 8 * 7) && VirtualProtect(&vt[6], sizeof(void*), PAGE_READWRITE, &old))
+        {
+            g_stqFindOrig = (StqFindFn)vt[6];
+            vt[6] = (void*)HookStqFind;
+            VirtualProtect(&vt[6], sizeof(void*), old, &old);
+            rt::Log(L"search: show all: highlight query Find swapped (%p)", g_stqFindOrig);
+        }
+    }
+    return g_saHiOrig(self, a2, a3, a4);
+}
+
 static BYTE* SaCaveNear(BYTE* b)
 {
     return PageNear(b, PAGE_EXECUTE_READWRITE);
@@ -1934,6 +1996,7 @@ static void HookShowAllSystemUi()
     static const FixedTarget kConv = {0x17D490, {0x48, 0x8B, 0xC4, 0x4C, 0x89, 0x48, 0x20, 0x44, 0x89, 0x40, 0x18, 0x48, 0x89, 0x48, 0x08, 0x55}, 16};
     static const FixedTarget kSel = {0x17B8A0, {0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x55, 0x53, 0x56, 0x57}, 14};
     static const FixedTarget kGet = {0x17AAE0, {0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57}, 13};
+    static const FixedTarget kHi = {0x17BDE0, {0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C}, 16};
     static const FixedTarget kType = {0x309979, {0x83, 0xF9, 0x0B, 0x75, 0x35, 0x48, 0x8D, 0x4D, 0x90, 0xE8, 0x49, 0xD8, 0xF0, 0xFF}, 14};
     if (!b || !MatchFixed((HMODULE)b, kConv) || !MatchFixed((HMODULE)b, kSel) || !MatchFixed((HMODULE)b, kGet) ||
         !MatchFixed((HMODULE)b, kType))
@@ -1980,8 +2043,9 @@ static void HookShowAllSystemUi()
     }
     const int hooks = (rt::Hook(b + kConv.rva, (void*)HookSaConv, (void**)&g_saConvOrig) ? 1 : 0) +
                       (rt::Hook(b + kSel.rva, (void*)HookSaSel, (void**)&g_saSelOrig) ? 1 : 0) +
-                      (rt::Hook(b + kGet.rva, (void*)HookSaGet, (void**)&g_saGetOrig) ? 1 : 0);
-    rt::Log(L"search: show all row in the system ui (%p, cave %p): type patch %d, hooks %d/3", b, cave, ok ? 1 : 0, hooks);
+                      (rt::Hook(b + kGet.rva, (void*)HookSaGet, (void**)&g_saGetOrig) ? 1 : 0) +
+                      (MatchFixed((HMODULE)b, kHi) && rt::Hook(b + kHi.rva, (void*)HookSaHi, (void**)&g_saHiOrig) ? 1 : 0);
+    rt::Log(L"search: show all row in the system ui (%p, cave %p): type patch %d, hooks %d/4", b, cave, ok ? 1 : 0, hooks);
 }
 
 void HookShowAllRow(HMODULE h)
