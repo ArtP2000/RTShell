@@ -24,7 +24,7 @@ struct Ctl
     const wchar_t* text;
     DWORD style;
     int id;
-    RECT dlu;  // dialog units
+    RECT dlu;  // dialog shit
 };
 
 const Ctl kControls[] = {

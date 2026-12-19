@@ -11,7 +11,7 @@
 
 namespace setup
 {
-// files rtshell needs, pulled out by the wizard
+// crap rtshell needs, pulled out by the wizard
 const std::vector<AssetSpec>& Assets()
 {
     // fromWim = path in 9785 install.wim, fromCab = suffix match in the kb
@@ -83,7 +83,7 @@ std::wstring DefaultInstallDir()
 }
     static const char kMagic[8] = {'R', 'T', 'S', 'H', 'E', 'L', 'L', '1'};
 
-// RTSHELLLLLLL !!11
+// crazy shit
 // ⠀⠀⠀⠀⠀⠀⠀⣠⣤⣤⣤⡤⢤⣤⣤⣤⣤⣤⣄⣀⣀⡀⠀⠀⠀⠀⠀⠀⠀⠀
 // ⠀⠀⠀⠀⠀⣠⣿⡿⣟⠯⡒⢯⣽⣓⣒⢾⣯⣭⣿⣿⠿⠭⠭⣯⣷⣦⡀⠀⠀⠀
 // ⠀⠀⠀⠀⣰⣿⣯⣞⣕⣽⠾⠿⠿⠿⢿⣏⣿⣿⣿⡗⣽⣿⣿⣷⡝⣿⣿⡆⠀⠀

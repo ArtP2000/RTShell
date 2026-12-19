@@ -77,7 +77,7 @@ bool MountIsoAndFindWim(const std::wstring& iso, std::wstring* wimPath, std::wst
         CloseHandle(h);
         return false;
     }
-    // PERMANENT keeps it mounted after close
+    // PERMANENT keeps shit mounted after close
     CloseHandle(h);
 
     DWORD letter = 0;

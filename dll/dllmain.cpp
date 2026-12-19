@@ -19,7 +19,7 @@
 
 namespace
 {
-// late-loaded module hook so usercpl.dll / authui.dll get their rounded usertile hooks...
+// late-loaded module hook so usercpl.dll / authui.dll get their rounded usertile shit...
 using LoadLibraryExW_t = HMODULE(WINAPI*)(LPCWSTR, HANDLE, DWORD);
 LoadLibraryExW_t g_origLoadLibraryExW = nullptr;
 

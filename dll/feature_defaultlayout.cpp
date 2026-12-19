@@ -19,7 +19,7 @@ const wchar_t kUserKey[] = L"Software\\RTShell";
 const wchar_t kAdvanced[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
 
 // set left column - the start menu pinned list as in rt u3 defaults
-
+// a 100% default menu looks like shit
 const CLSID kClsidStartMenuPin = {0xA2A9545D, 0xA0C2, 0x42B4, {0x97, 0x08, 0xA0, 0xB2, 0xBA, 0xDD, 0x77, 0xC8}};
 const IID kIidPinnedList = {0x41B08956, 0xE129, 0x4F2B, {0xBE, 0x8F, 0x8D, 0x42, 0x0C, 0xB4, 0x42, 0x82}};
 
