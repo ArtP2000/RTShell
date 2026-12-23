@@ -107,6 +107,14 @@ CONTEXT g_searchCtx;
 volatile LONG g_searchArmed = 0;
 volatile LONG g_searchRecovered = 0;
 volatile DWORD g_searchTid = 0;
+// ui threads of the two search panes, each one loads the search pri once. the menu one does it while
+// _InitializeSearchPane waits for it, the other one is the charm
+volatile DWORD g_menuUiTid = 0;
+volatile DWORD g_charmUiTid = 0;
+bool OnCharmThread(DWORD tid)
+{
+    return tid && tid == g_charmUiTid && tid != g_menuUiTid;
+}
 
 CONTEXT g_facCtx;
 volatile LONG g_facArmed = 0;
@@ -1412,9 +1420,12 @@ static HRESULT __fastcall Hook_QueryRec(void* self, DWORD rank, void* query, voi
     // rt checks SearchView == 3, but 9785 doesnt always send it (didnt in the logs), so also go by
     // "our Start menu is on screen" - the charm pane never is
     const bool menu = MenuHwnd() != nullptr;
+    const DWORD fgTid = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
+    const bool charm = OnCharmThread(fgTid);
     if (InterlockedIncrement(&g_queryRecSeen) <= 30)
-        rt::Log(L"search: query record rank=0x%X isQuery=%u view=%ld menu=%d", rank, isQuery, g_searchView, menu);
-    const bool startView = g_searchView == 3 || menu;
+        rt::Log(L"search: query record rank=0x%X isQuery=%u view=%ld menu=%d charm=%d (fg tid %lu)", rank, isQuery,
+                g_searchView, menu, charm, fgTid);
+    const bool startView = (g_searchView == 3 || menu) && !charm;
     if (isQuery && coll && startView)
     {
         ShowAllColl c = {g_sacVtbl, coll};
@@ -1872,6 +1883,13 @@ static INT_PTR HookSaSel(void* a, void* b, void* c, void* d, void* e, void* f, v
     const INT_PTR r = g_saSelOrig(a, b, c, d, e, f, g, h, i, j, k, l);
     if ((HRESULT)r >= 0 && c && *(DWORD*)((BYTE*)a + 0x20) == 1 && SaItemIsShowAll((BYTE*)a))
     {
+        // the charm has no such template (blank row), there its just the normal query row
+        const DWORD tid = GetCurrentThreadId();
+        static volatile LONG s_n = 0;
+        if (InterlockedIncrement(&s_n) <= 10)
+            rt::Log(L"search: show all row on ui thread %lu (menu %lu, charm %lu)", tid, g_menuUiTid, g_charmUiTid);
+        if (OnCharmThread(tid))
+            return r;
         static const wchar_t kKey[] = L"GlobalSuggestions_QueryTemplate_StartMenuShowAllResults";
         if (IUnknown* key = SaBoxString(kKey, (UINT32)wcslen(kKey)))
         {
@@ -1890,7 +1908,7 @@ static SaGetFn g_saGetOrig;
 static HRESULT HookSaGet(void* self, void* a2, void* a3, void* a4, ULONG_PTR a5, IUnknown* val, void* a7, void* a8)
 {
     IUnknown* repl = nullptr;
-    if (val && g_saIdOff >= 0 && SaItemIsShowAll((BYTE*)self))
+    if (val && g_saIdOff >= 0 && !OnCharmThread(GetCurrentThreadId()) && SaItemIsShowAll((BYTE*)self))
     {
         void* pv = nullptr;
         if (SUCCEEDED(val->QueryInterface(kIID_PropValue, &pv)) && pv)
@@ -2429,18 +2447,11 @@ HANDLE WINAPI Hook_CreateFileW(LPCWSTR name, DWORD acc, DWORD share, LPSECURITY_
                 low.find(L"\\systemresources\\windows.ui.search\\") != std::wstring::npos;
             const bool mainPri = isUiSearch && isPri && low.find(L"\\pris\\") == std::wstring::npos &&
                                  _wcsicmp(name, g_searchPriRedirect.c_str()) != 0;
-            // the menu loads its pri on its own ui thread while the tray one sits in _InitializeSearchPane, so
-            // the thread id says nothing. stock pri there = menu hangs. anything outside of init should be the charm
-            static const bool charmStock = [] {
-                DWORD v = 0;
-                return rt::RegReadDword(HKEY_LOCAL_MACHINE, rt::kRTShellKey, L"SearchCharmStockPri", &v) && v;
-            }();
-            if (mainPri && !g_searchArmed && charmStock)
-                rt::Log(L"CreateFileW: pri outside of menu init (tid %lu), left stock", GetCurrentThreadId());
-            else if (mainPri)
+            if (mainPri)
             {
                 rt::Log(L"CreateFileW redirect: '%s' -> '%s' (tid %lu, menu init %ld)", name,
                         g_searchPriRedirect.c_str(), GetCurrentThreadId(), g_searchArmed);
+                (g_searchArmed ? g_menuUiTid : g_charmUiTid) = GetCurrentThreadId();
                 g_winTid = GetCurrentThreadId();
                 InterlockedExchange(&g_winLeft, 8);
                 // merge can take 400ms+ cold, outside the window it silently used the stock cache
