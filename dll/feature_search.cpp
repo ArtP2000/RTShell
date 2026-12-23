@@ -1353,6 +1353,8 @@ static HRESULT __stdcall Sac_Clear(ShowAllColl* c)
 
 // logging wrapper around the show-all record: who reads it, which keys, through what interface
 static volatile DWORD g_showAllAt;  // tick of the last show all record (menu search pass going on)
+static wchar_t g_showAllName[300];  // query of the newest show all record
+static const PROPERTYKEY kNameKey = {{0xB725F130, 0x47EF, 0x101A, {0xA5, 0xF1, 0x02, 0x60, 0x8C, 0x9E, 0xEB, 0xAC}}, 10};
 static const PROPERTYKEY kRankKey = {{0x28636AA6, 0x953D, 0x11D2, {0xB5, 0xD6, 0x00, 0xC0, 0x4F, 0xD9, 0x18, 0xD0}}, 26};
 
 static HRESULT __stdcall Sac_AddObject(ShowAllColl* c, IUnknown* rec)
@@ -1379,6 +1381,12 @@ static HRESULT __stdcall Sac_AddObject(ShowAllColl* c, IUnknown* rec)
         set(ps, kRankKey, v);
         ((IUnknown*)ps)->Release();
         g_showAllAt = GetTickCount();
+        PROPVARIANT nv;
+        PropVariantInit(&nv);
+        if (SUCCEEDED(((HRESULT(__stdcall*)(void*, const PROPERTYKEY&, PROPVARIANT*))(*(void***)ps)[5])(ps, kNameKey, &nv)) &&
+            nv.vt == VT_LPWSTR && nv.pwszVal)
+            lstrcpynW(g_showAllName, nv.pwszVal, 300);
+        PropVariantClear(&nv);
         static volatile LONG s_n;
         if (InterlockedIncrement(&s_n) <= 5)
             rt::Log(L"search: show all record added (type 0x%08X, id 0x%08X)", (unsigned)h1, (unsigned)h2);
@@ -1832,11 +1840,12 @@ static HRESULT HookSaConv(void* a, void* b, ULONG_PTR c, void* outId, DWORD* out
         why = "query row, the menu only shows the show all row";
     else if (showAll)
     {
-        // one per search, for what was typed (28.1), not for a history suggestion
+        // one per search, for the newest query. 28.1 can come after it ("ddddd" showed nothing), so
+        // go by the record we made
         static wchar_t last[300];
         static DWORD lastT;
         const DWORD now = GetTickCount();
-        if (lstrcmpW(nm, g_saTyped) || (!lstrcmpW(nm, last) && now - lastT < 500))
+        if (lstrcmpW(nm, g_showAllName) || (!lstrcmpW(nm, last) && now - lastT < 500))
             why = "show all for something else than what was typed";
         else
         {
@@ -2419,6 +2428,14 @@ HANDLE WINAPI Hook_CreateFileW(LPCWSTR name, DWORD acc, DWORD share, LPSECURITY_
             const bool isUiSearch =
                 low.find(L"\\systemresources\\windows.ui.search\\") != std::wstring::npos;
             if (isUiSearch && isPri && low.find(L"\\pris\\") == std::wstring::npos &&
+                _wcsicmp(name, g_searchPriRedirect.c_str()) != 0 && GetCurrentThreadId() != g_searchTid)
+            {
+                // search charm (own thread), keeps the stock pri. rt's breaks its search box
+                static volatile LONG s_n = 0;
+                if (InterlockedIncrement(&s_n) <= 3)
+                    rt::Log(L"CreateFileW: pri for thread %lu (charm), left stock", GetCurrentThreadId());
+            }
+            else if (isUiSearch && isPri && low.find(L"\\pris\\") == std::wstring::npos &&
                 _wcsicmp(name, g_searchPriRedirect.c_str()) != 0)
             {
                 rt::Log(L"CreateFileW redirect: '%s' -> '%s'", name, g_searchPriRedirect.c_str());

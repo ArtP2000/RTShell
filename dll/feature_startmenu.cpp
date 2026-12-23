@@ -1759,6 +1759,26 @@ void TrimRecentMenu(HMENU m, HWND owner)
                 break;
             }
     }
+    // shift adds verbs with no text of their own (blank row in the menu), rt has none of those
+    for (int i = GetMenuItemCount(m) - 1; i >= 0; --i)
+    {
+        MENUITEMINFOW mi = {sizeof(mi)};
+        mi.fMask = MIIM_FTYPE | MIIM_SUBMENU | MIIM_ID | MIIM_STRING;
+        wchar_t t[128] = {};
+        mi.dwTypeData = t;
+        mi.cch = ARRAYSIZE(t);
+        if (!GetMenuItemInfoW(m, i, TRUE, &mi) || (mi.fType & (MFT_SEPARATOR | MFT_OWNERDRAW)) || mi.hSubMenu)
+            continue;
+        bool blank = true;
+        for (const wchar_t* p = t; *p; ++p)
+            if (*p != L' ' && *p != L'&' && *p != L'\t')
+                blank = false;
+        if (blank)
+        {
+            rt::Log(L"Start menu: dropped a blank item (id %u, type 0x%X)", mi.wID, mi.fType);
+            DeleteMenu(m, i, MF_BYPOSITION);
+        }
+    }
     // separators left at the start / end / doubled
     for (int i = GetMenuItemCount(m) - 1; i >= 0; --i)
         if (IsSeparator(m, i) && (i == 0 || i == GetMenuItemCount(m) - 1 || IsSeparator(m, i - 1)))
