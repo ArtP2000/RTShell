@@ -2427,18 +2427,20 @@ HANDLE WINAPI Hook_CreateFileW(LPCWSTR name, DWORD acc, DWORD share, LPSECURITY_
             const std::wstring low = LowerW(name, n);
             const bool isUiSearch =
                 low.find(L"\\systemresources\\windows.ui.search\\") != std::wstring::npos;
-            if (isUiSearch && isPri && low.find(L"\\pris\\") == std::wstring::npos &&
-                _wcsicmp(name, g_searchPriRedirect.c_str()) != 0 && GetCurrentThreadId() != g_searchTid)
+            const bool mainPri = isUiSearch && isPri && low.find(L"\\pris\\") == std::wstring::npos &&
+                                 _wcsicmp(name, g_searchPriRedirect.c_str()) != 0;
+            // the menu loads its pri on its own ui thread while the tray one sits in _InitializeSearchPane, so
+            // the thread id says nothing. stock pri there = menu hangs. anything outside of init should be the charm
+            static const bool charmStock = [] {
+                DWORD v = 0;
+                return rt::RegReadDword(HKEY_LOCAL_MACHINE, rt::kRTShellKey, L"SearchCharmStockPri", &v) && v;
+            }();
+            if (mainPri && !g_searchArmed && charmStock)
+                rt::Log(L"CreateFileW: pri outside of menu init (tid %lu), left stock", GetCurrentThreadId());
+            else if (mainPri)
             {
-                // search charm (own thread), keeps the stock pri. rt's breaks its search box
-                static volatile LONG s_n = 0;
-                if (InterlockedIncrement(&s_n) <= 3)
-                    rt::Log(L"CreateFileW: pri for thread %lu (charm), left stock", GetCurrentThreadId());
-            }
-            else if (isUiSearch && isPri && low.find(L"\\pris\\") == std::wstring::npos &&
-                _wcsicmp(name, g_searchPriRedirect.c_str()) != 0)
-            {
-                rt::Log(L"CreateFileW redirect: '%s' -> '%s'", name, g_searchPriRedirect.c_str());
+                rt::Log(L"CreateFileW redirect: '%s' -> '%s' (tid %lu, menu init %ld)", name,
+                        g_searchPriRedirect.c_str(), GetCurrentThreadId(), g_searchArmed);
                 g_winTid = GetCurrentThreadId();
                 InterlockedExchange(&g_winLeft, 8);
                 // merge can take 400ms+ cold, outside the window it silently used the stock cache
