@@ -1,4 +1,5 @@
 // menu gets its own tile store like rtu3, appsFolder.itemdata-ms* -> appsFolder.menu.itemdata-ms*
+// same for the default layout file, appsFolderLayout.bin -> appsFolderLayout-menu.bin
 
 #include <windows.h>
 #include <winternl.h>
@@ -13,7 +14,10 @@ namespace
 {
 const wchar_t kStem[] = L"appsFolder.itemdata-ms";
 const wchar_t kMenuStem[] = L"appsFolder.menu.itemdata-ms";
-const size_t kStemLen = ARRAYSIZE(kStem) - 1;
+// start screen layout from an oem / customized image. windows takes it before the built in one, so the menu
+// came up with the start screen tiles on such pcs. rt looks for its own -menu file here
+const wchar_t kBin[] = L"appsFolderLayout.bin";
+const wchar_t kMenuBin[] = L"appsFolderLayout-menu.bin";
 
 struct FILE_RENAME_INFORMATION_T
 {
@@ -27,20 +31,36 @@ const int kFileLinkInformation = 11;
 
 volatile LONG g_logged = 0;
 
-// last path component starts with appsFolder.itemdata-ms -> swap to menu stem
+// last path component starts with one of ours -> swap to the menu one
 bool Rewrite(const wchar_t* name, size_t count, std::wstring* out)
 {
-    if (!name || count < kStemLen)
+    if (!name)
         return false;
     size_t start = count;
     while (start > 0 && name[start - 1] != L'\\' && name[start - 1] != L'/')
         --start;
-    if (count - start < kStemLen || _wcsnicmp(name + start, kStem, kStemLen) != 0)
-        return false;
-    out->assign(name, start);
-    out->append(kMenuStem);
-    out->append(name + start + kStemLen, count - start - kStemLen);
-    return true;
+    static const struct { const wchar_t* from; const wchar_t* to; size_t len; } kNames[] = {
+        {kStem, kMenuStem, ARRAYSIZE(kStem) - 1},
+        {kBin, kMenuBin, ARRAYSIZE(kBin) - 1},
+    };
+    for (const auto& k : kNames)
+    {
+        if (count - start < k.len || _wcsnicmp(name + start, k.from, k.len) != 0)
+            continue;
+        out->assign(name, start);
+        out->append(k.to);
+        out->append(name + start + k.len, count - start - k.len);
+        return true;
+    }
+    return false;
+}
+
+// taskbar of this very explorer is up = the start screen store is loaded already
+bool TaskbarUp()
+{
+    DWORD pid = 0;
+    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    return tray && GetWindowThreadProcessId(tray, &pid) && pid == GetCurrentProcessId();
 }
 
 struct Redirected
@@ -306,7 +326,15 @@ bool Feature_MenuStore_Init(HMODULE self, bool resetToDefault)
     if (g_up)
         return true;
     (void)self;
+    if (TaskbarUp())
+    {
+        // too late, redirecting now would save the start screen tiles as the menu layout
+        Log(L"Menu store: hooked after the taskbar came up, store left alone till explorer restarts");
+        return false;
+    }
     const std::wstring dir = StoreFolder();
+    Log(L"Menu store: start screen default layout file %s",
+        GetFileAttributesW((dir + kBin).c_str()) != INVALID_FILE_ATTRIBUTES ? L"present, menu skips it" : L"not there");
     (void)resetToDefault;  // no store yet = windows builds it from the default layout (ours) by itself
     (void)&ResetMenuStore;
     HookLayoutXml();

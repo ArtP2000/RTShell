@@ -572,6 +572,7 @@ struct InjectJob
 {
     DWORD pid;
     bool logon;
+    bool early;  // was running before the service
 };
 
 LONGLONG ProcessAgeMs(DWORD pid)
@@ -696,11 +697,85 @@ void GiveColorSection(DWORD pid)
             (unsigned long long)(ULONG_PTR)theirs);
 }
 
+// explorer was up before the service (autologon, slow disk): its tile store is loaded already so the menu would
+// get the start screen layout. bring it up again and hook the new one from the start
+bool RestartLateExplorer(DWORD pid)
+{
+    DWORD session = 0;
+    if (!ProcessIdToSessionId(pid, &session))
+        return false;
+    HANDLE proc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_INFORMATION, FALSE, pid);
+    HANDLE tok = nullptr, prim = nullptr;
+    if (proc && OpenProcessToken(proc, TOKEN_DUPLICATE | TOKEN_QUERY, &tok))
+        DuplicateTokenEx(tok, TOKEN_ALL_ACCESS, nullptr, SecurityImpersonation, TokenPrimary, &prim);
+    if (tok)
+        CloseHandle(tok);
+    // no token = couldnt start it again, dont touch it
+    const bool killed = prim && TerminateProcess(proc, 0);
+    if (killed)
+        WaitForSingleObject(proc, 5000);
+    if (proc)
+        CloseHandle(proc);
+    if (!killed)
+    {
+        if (prim)
+            CloseHandle(prim);
+        return false;
+    }
+    rt::Log(L"service: explorer pid=%lu was up before us, restarting it", pid);
+
+    // winlogon usually does it by itself
+    bool back = false;
+    for (int i = 0; i < 30 && !back; ++i)
+    {
+        Sleep(100);
+        for (DWORD p : FindProcesses(L"explorer.exe", false))
+        {
+            DWORD s = 0;
+            back |= p != pid && ProcessIdToSessionId(p, &s) && s == session;
+        }
+    }
+    if (!back)
+    {
+        wchar_t win[MAX_PATH] = {};
+        GetWindowsDirectoryW(win, MAX_PATH);
+        std::wstring cmd = L"\"" + std::wstring(win) + L"\\explorer.exe\"";
+        using CreateEnv_t = BOOL(WINAPI*)(LPVOID*, HANDLE, BOOL);
+        using DestroyEnv_t = BOOL(WINAPI*)(LPVOID);
+        HMODULE ue = LoadLibraryW(L"userenv.dll");
+        auto createEnv = ue ? (CreateEnv_t)GetProcAddress(ue, "CreateEnvironmentBlock") : nullptr;
+        auto destroyEnv = ue ? (DestroyEnv_t)GetProcAddress(ue, "DestroyEnvironmentBlock") : nullptr;
+        LPVOID env = nullptr;
+        if (createEnv && !createEnv(&env, prim, FALSE))
+            env = nullptr;
+        wchar_t desk[] = L"winsta0\\default";
+        STARTUPINFOW si = {sizeof(si)};
+        si.lpDesktop = desk;
+        PROCESS_INFORMATION pi = {};
+        const BOOL ok = CreateProcessAsUserW(prim, nullptr, &cmd[0], nullptr, nullptr, FALSE,
+                                             CREATE_UNICODE_ENVIRONMENT, env, nullptr, &si, &pi);
+        rt::Log(L"service: explorer started by hand (%d, err %lu)", ok, ok ? 0 : GetLastError());
+        if (ok)
+        {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        if (env && destroyEnv)
+            destroyEnv(env);
+        if (ue)
+            FreeLibrary(ue);
+    }
+    CloseHandle(prim);
+    return true;
+}
+
 DWORD WINAPI InjectWorker(LPVOID p)
 {
     InjectJob job = *(InjectJob*)p;
     delete (InjectJob*)p;
     const std::wstring dll = HookDllPath();
+    if (job.early && !job.logon && ProcessAgeMs(job.pid) > 1500 && RestartLateExplorer(job.pid))
+        return 0;  // the scan picks up the new one
     // InjectDelayMs: wait this long before injecting a new explorer (default 0)
     DWORD delay = 0;
     rt::RegReadDword(HKEY_LOCAL_MACHINE, rt::kRTShellKey, L"InjectDelayMs", &delay);
@@ -786,6 +861,7 @@ void WINAPI SvcMain(DWORD, LPWSTR*)
     std::vector<DWORD> handled;
     std::vector<std::pair<DWORD, bool>> now;
     std::vector<BYTE> buf;
+    bool first = true;
     // 50ms, explorer gets hooked way before twinui/pearl, logonui before the user tile
     while (WaitForSingleObject(g_svcStop, 50) == WAIT_TIMEOUT)
     {
@@ -800,12 +876,13 @@ void WINAPI SvcMain(DWORD, LPWSTR*)
             keep.push_back(pr.first);
             if (known)
                 continue;
-            HANDLE th = CreateThread(nullptr, 0, InjectWorker, new InjectJob{pr.first, pr.second},
+            HANDLE th = CreateThread(nullptr, 0, InjectWorker, new InjectJob{pr.first, pr.second, first},
                                      0, nullptr);
             if (th)
                 CloseHandle(th);
         }
         handled.swap(keep);
+        first = false;
     }
     rt::Log(L"service: stopping");
     SetSvcState(SERVICE_STOPPED);
