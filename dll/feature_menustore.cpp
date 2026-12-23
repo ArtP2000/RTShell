@@ -55,9 +55,12 @@ bool Rewrite(const wchar_t* name, size_t count, std::wstring* out)
     return false;
 }
 
-// taskbar of this very explorer is up = the start screen store is loaded already
-bool TaskbarUp()
+// taskbar of this very explorer is up and twinui is in = the start screen store is loaded already
+// (the tray window alone shows up way earlier)
+bool TooLate()
 {
+    if (!GetModuleHandleW(L"twinui.dll"))
+        return false;
     DWORD pid = 0;
     HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
     return tray && GetWindowThreadProcessId(tray, &pid) && pid == GetCurrentProcessId();
@@ -326,7 +329,7 @@ bool Feature_MenuStore_Init(HMODULE self, bool resetToDefault)
     if (g_up)
         return true;
     (void)self;
-    if (TaskbarUp())
+    if (TooLate())
     {
         // too late, redirecting now would save the start screen tiles as the menu layout
         Log(L"Menu store: hooked after the taskbar came up, store left alone till explorer restarts");
@@ -337,8 +340,6 @@ bool Feature_MenuStore_Init(HMODULE self, bool resetToDefault)
         GetFileAttributesW((dir + kBin).c_str()) != INVALID_FILE_ATTRIBUTES ? L"present, menu skips it" : L"not there");
     (void)resetToDefault;  // no store yet = windows builds it from the default layout (ours) by itself
     (void)&ResetMenuStore;
-    HookLayoutXml();
-
     HMODULE nt = GetModuleHandleW(L"ntdll.dll");
     struct
     {
@@ -365,6 +366,7 @@ bool Feature_MenuStore_Init(HMODULE self, bool resetToDefault)
     }
     Log(L"Menu store: %d/%d ntdll hooks - the Start menu uses appsFolder.menu.itemdata-ms (as on RT)",
         n, (int)ARRAYSIZE(hooks));
+    HookLayoutXml();  // after the file ones, its slow
     g_up = n == (int)ARRAYSIZE(hooks);
     return g_up;
 }
