@@ -487,6 +487,9 @@ bool CallPearlUpdateTheme(void* pearl)
 void* g_pearlKeys[8] = {};
 int g_pearlOpen[8] = {};
 ULONGLONG g_lastClose = 0;
+void* g_mainPearl = nullptr;
+HMONITOR g_menuMon = nullptr;   // where the menu was shown last
+HMONITOR g_clickMon = nullptr;  // start button just clicked, till 0x568 gets there
 
 bool PearlGetOpen(void* p)
 {
@@ -663,9 +666,24 @@ void OpenMenu(void* pearl)
     InterlockedExchange(&g_opening, 0);
 }
 
-// start button path, same as the mod: ask the tray for 0x568
+// start button path. like rt: close the menu if its open on another monitor, then the stock code moves the
+// launcher to the monitor of this button and calls ShowStartView (-> 0x568). the menu opens where the launcher is
 HRESULT RT_THISCALL Hook_ShowStartPage(void* self RT_EDX)
 {
+    if (StartOn() && self && pOrigShowStartPage)
+    {
+        const HWND button = *(HWND*)((char*)self + RT_OFF(8, 4));
+        const HMONITOR mon = MonitorFromWindow(button, MONITOR_DEFAULTTONEAREST);
+        rt::Log(L"ShowStartPage: button=%p monitor=%p, menu was on %p", button, mon, g_menuMon);
+        if (g_mainPearl && pfnIsStartMenuOpen && pfnIsStartMenuOpen(g_mainPearl RT_EDX_ARG) && g_menuMon != mon)
+            Hook_CloseStartMenu(g_mainPearl RT_EDX_ARG);
+        g_clickMon = mon;
+        const HRESULT hr = pOrigShowStartPage(self RT_EDX_ARG);
+        if (SUCCEEDED(hr))
+            return hr;
+        g_clickMon = nullptr;
+        rt::Log(L"ShowStartPage: stock path failed 0x%08X", (unsigned)hr);
+    }
     if (StartOn() && self)
     {
         HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
@@ -677,6 +695,19 @@ HRESULT RT_THISCALL Hook_ShowStartPage(void* self RT_EDX)
         }
     }
     return pOrigShowStartPage ? pOrigShowStartPage(self RT_EDX_ARG) : S_OK;
+}
+
+// monitor the menu is on right now
+HMONITOR MenuMonitor()
+{
+    for (HWND h = nullptr; (h = FindWindowExW(nullptr, h, L"DV2ControlHost", nullptr)) != nullptr;)
+    {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        if (pid == GetCurrentProcessId() && IsWindowVisible(h))
+            return MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+    }
+    return nullptr;
 }
 
 LRESULT RT_THISCALL Hook_TrayWndProc(void* self RT_EDX, HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -707,16 +738,25 @@ LRESULT RT_THISCALL Hook_TrayWndProc(void* self RT_EDX, HWND hWnd, UINT msg, WPA
             if (self && pOrigDisplayStartMenu)
             {
                 void* pearl = (char*)self + kTrayPearl;
+                g_mainPearl = pearl;
+                const HMONITOR clicked = g_clickMon;
+                g_clickMon = nullptr;
                 const bool isOpen = pfnIsStartMenuOpen ? pfnIsStartMenuOpen(pearl RT_EDX_ARG)
                                                        : PearlGetOpen(pearl);
                 const bool toggles = wParam <= 11 && ((0x826u >> wParam) & 1u) != 0;
                 rt::Log(L"Tray 0x568: isOpen=%d toggles=%d", isOpen ? 1 : 0, toggles ? 1 : 0);
                 if (isOpen && toggles)
                     Hook_CloseStartMenu(pearl RT_EDX_ARG);
-                else if (!isOpen && toggles && GetTickCount64() - g_lastClose < 300)
-                    ;  // debounce
+                else if (!isOpen && toggles && GetTickCount64() - g_lastClose < 300 &&
+                         (!clicked || clicked == g_menuMon))
+                    ;  // debounce, not when its the button of another monitor
                 else
+                {
                     OpenMenu(pearl);
+                    const HMONITOR now = MenuMonitor();
+                    g_menuMon = now ? now : clicked;
+                    rt::Log(L"Tray 0x568: menu on monitor %p (clicked %p)", g_menuMon, clicked);
+                }
             }
             return 0;
         }
@@ -732,7 +772,7 @@ HRESULT RT_STDCALL Hook_ShowStartView(void* self, int method, int flags)
         rt::Log(L"ShowStartView: redirect to menu, tray=%p (method=%d flags=%d)", tray, method,
                 flags);
         if (tray)
-            PostMessageW(tray, 0x568, (WPARAM)1, 0);
+            PostMessageW(tray, 0x568, (WPARAM)method, 0);  // rt passes the method too
         return 0;
     }
     return pOrigShowStartView ? pOrigShowStartView(self, method, flags) : 0;
