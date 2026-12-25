@@ -251,15 +251,15 @@ void BuildStep()
             L"It installs a proper Start Menu, new rounded user profile pictures (if you select "
             L"that feature) and many more!\r\n\r\n"
             L"To use this installer, you'll need:\r\n"
-            L"    \x2022  a Windows 10 build 9785 ISO (for the start menu search pane)\r\n"
             L"    \x2022  KB3033055 msu Update package for Windows RT\r\n\r\n"
+            L"A Windows 10 build 9785 ISO is optional. Its Start menu search pane is tried first.\r\n\r\n"
             L"RTShell is provided \"as is\", without any warranty.\r\n\r\n"
             L"Click Next to continue.",
             SS_NOPREFIX, X, y, W, 245, 0);
         break;
 
     case STEP_SOURCES:
-        Add(L"STATIC", L"Windows 10 build 9785 ISO:", SS_NOPREFIX, X, y, W, 15, 0);
+        Add(L"STATIC", L"Windows 10 build 9785 ISO (optional):", SS_NOPREFIX, X, y, W, 15, 0);
         Add(L"EDIT", g_iso.c_str(), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, X, y + 18,
             W - kBtnW - 6, 21, ID_ISO);
         Add(L"BUTTON", L"Browse\x2026", BS_PUSHBUTTON | WS_TABSTOP, X + W - kBtnW, y + 17, kBtnW,
