@@ -71,7 +71,9 @@ void StartExplorerFeatures()
         rt::Feature_MenuVerbs_Init();
         rt::Feature_TileInput_Init();
         rt::Feature_StartMenu_Init();
+        rt::Feature_StartPin_Init();
         rt::Feature_Search_Init();
+        rt::Feature_TileDrop_Init();
     }
     else
         rt::Feature_MenuVerbs_Remove();
