@@ -103,7 +103,9 @@ add_library(rtshell_hook SHARED
     dll/feature_defaultlayout.cpp
     dll/feature_menustore.cpp
     dll/feature_menuverbs.cpp
+    dll/feature_startpin.cpp
     dll/feature_tileinput.cpp
+    dll/feature_tiledrop.cpp
     dll/rtshell_hook.rc
 )
 target_link_libraries(rtshell_hook PRIVATE rtcommon minhook
