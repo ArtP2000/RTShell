@@ -4,6 +4,7 @@
 #include "common/rt_payload.h"
 
 #include <shlwapi.h>
+#include <dwmapi.h>
 #include <objbase.h>
 #include <propidl.h>
 #include <propkeydef.h>
@@ -12,6 +13,7 @@
 #include <utility>
 #include <cwctype>
 #include <cstring>
+#include <atomic>
 #include <intrin.h>
 #pragma intrinsic(_ReturnAddress)
 
@@ -19,9 +21,15 @@
 
 namespace
 {
-HMODULE g_customSearchDll = nullptr;
-// av guard fired = search holds its lock forever, dont touch it again
-volatile LONG g_searchDead = 0;
+enum class SearchMode { Charm, Preview, Native };
+
+std::atomic<HMODULE> g_customSearchDll{nullptr};
+std::atomic<SearchMode> g_searchMode{SearchMode::Charm};
+std::atomic<bool> g_previewFailed{false};
+std::atomic<bool> g_nativeFailed{false};
+std::atomic<bool> g_loaderFinished{false};
+bool g_nativeResources = false;
+bool g_menuSearchDisabled = false;
 
 // explorers search entry points wait here till the 9785 dll is loaded, otherwise charms sometimes
 HANDLE g_searchReady = nullptr;  // set when LoadCustomSearchDll is done
@@ -61,13 +69,10 @@ bool AllowSearchUiActivation(PCWSTR what, void* caller)
     return false;
 }
 
-bool SearchEnabled()
+bool UsePreviewSearch()
 {
-    if (g_searchDead)
-        return false;
-    DWORD v = 0;
-    return g_customSearchDll ||
-           (rt::RegReadDword(HKEY_CURRENT_USER, rt::kRTShellKey, L"EnableSearch", &v) && v);
+    return g_customSearchDll && !g_previewFailed &&
+           (g_searchMode == SearchMode::Preview || GetCurrentThreadId() == g_searchLoaderTid);
 }
 
 void LogAddress(const wchar_t* tag, void* addr)
@@ -163,7 +168,6 @@ bool TryRecoverSearchFault(PEXCEPTION_POINTERS ep)
         return false;
     InterlockedExchange(&g_searchArmed, 0);
     InterlockedExchange(&g_searchRecovered, 1);
-    InterlockedExchange(&g_searchDead, 1);
     {
         HMODULE m = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
@@ -172,7 +176,7 @@ bool TryRecoverSearchFault(PEXCEPTION_POINTERS ep)
         wchar_t path[MAX_PATH] = L"?";
         if (m)
             GetModuleFileNameW(m, path, ARRAYSIZE(path));
-        rt::Log(L"Search guard: AV in Windows.UI.Search recovered, search disabled for this host "
+        rt::Log(L"Search guard: AV in Windows.UI.Search recovered "
                 L"(%s Windows.UI.Search.dll+0x%llX, %s)",
                 m == g_customSearchDll ? L"build 9785 copy:" : L"STOCK 8.1 DLL:",
                 (unsigned long long)((char*)ep->ExceptionRecord->ExceptionAddress - (char*)m), path);
@@ -212,11 +216,12 @@ LONG CALLBACK CrashLogVeh(PEXCEPTION_POINTERS ep)
     return TryRecoverSearchFault(ep) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
 
-// charms fallback (no 9785): take what you type in the menu, win+s, put it into the charm panel
+// Search charm fallback: open with Win+S and replay text typed in the menu.
 HWND g_menuHwnd = nullptr;
 bool InVisibleMenu(HWND h);
 volatile LONG g_ttsViewToActivate = -1;  // ITypeToSearchPriv2::put_SearchViewToActivate
 HHOOK g_getMsgHook = nullptr;
+HHOOK g_nativeKeyboardHook = nullptr;
 std::wstring g_pendingText;
 UINT_PTR g_replayTimer = 0;
 // tag our own input so we dont recapture the replay (that looped the charm forever)
@@ -272,11 +277,64 @@ DWORD g_boxLastOpen = 0;
 void OpenCharmFromBox(const wchar_t* why)
 {
     const DWORD now = GetTickCount();
-    if (now - g_boxLastOpen < 700)
+    if (g_boxLastOpen && now - g_boxLastOpen < 700)
         return;
     g_boxLastOpen = now;
     rt::Log(L"Search box: %s -> opening Search charm (Win+S)", why);
     SendKeyChord(VK_LWIN, 'S');
+}
+
+HWND NativeSearchWindow()
+{
+    for (HWND h = FindWindowExW(nullptr, nullptr, L"StartMenuSearchPane", nullptr); h;
+         h = FindWindowExW(nullptr, h, L"StartMenuSearchPane", nullptr))
+    {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        if (pid == GetCurrentProcessId())
+            return h;
+    }
+    return nullptr;
+}
+
+bool ActivateNativeSearch()
+{
+    const HWND view = NativeSearchWindow();
+    if (view && (view == GetForegroundWindow() || SetForegroundWindow(view)))
+        return true;
+    rt::Log(L"Search: Windows 8.1 menu pane could not be activated; using Search charm");
+    g_nativeFailed = true;
+    g_searchMode = SearchMode::Charm;
+    return false;
+}
+
+bool StartsSearch(WPARAM vk)
+{
+    if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0 ||
+        GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0)
+        return false;
+    return (vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z') ||
+           (vk >= VK_NUMPAD0 && vk <= VK_DIVIDE && vk != VK_SEPARATOR) ||
+           (vk >= VK_OEM_1 && vk <= VK_OEM_3) || (vk >= VK_OEM_4 && vk <= VK_OEM_8) ||
+           vk == VK_OEM_102;
+}
+
+LRESULT CALLBACK NativeSearchKeyboard(int code, WPARAM vk, LPARAM flags)
+{
+    if (code == HC_ACTION && !(flags & 0x80000000u) && g_searchMode == SearchMode::Native &&
+        GetMessageExtraInfo() != (LPARAM)kOurInput && StartsSearch(vk) &&
+        InVisibleMenu(GetFocus()) && ActivateNativeSearch())
+    {
+        INPUT key = {};
+        key.type = INPUT_KEYBOARD;
+        key.ki.wVk = (WORD)vk;
+        key.ki.wScan = (WORD)((flags >> 16) & 0xFF);
+        key.ki.dwFlags = (flags & (1u << 24)) ? KEYEVENTF_EXTENDEDKEY : 0;
+        key.ki.dwExtraInfo = kOurInput;
+        if (SendInput(1, &key, sizeof(key)) == 1)
+            return 1;
+    }
+    return CallNextHookEx(nullptr, code, vk, flags);
 }
 
 LRESULT CALLBACK BoxSubProc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -288,10 +346,13 @@ LRESULT CALLBACK BoxSubProc(HWND h, UINT m, WPARAM w, LPARAM l)
             orig = g_boxSubs[i].orig;
             break;
         }
-    // with 9785 the box belongs to the menu search view
-    if (!SearchEnabled() &&
-        (m == WM_LBUTTONDOWN || m == 0x0246 /*WM_POINTERDOWN*/ || m == WM_LBUTTONDBLCLK))
-        OpenCharmFromBox(m == 0x0246 ? L"pointer down" : L"click");
+    if (m == WM_LBUTTONDOWN || m == WM_POINTERDOWN || m == WM_LBUTTONDBLCLK)
+    {
+        if (g_searchMode == SearchMode::Native && ActivateNativeSearch())
+            return 0;
+        if (g_searchMode == SearchMode::Charm)
+            OpenCharmFromBox(m == WM_POINTERDOWN ? L"pointer down" : L"click");
+    }
     return orig ? CallWindowProcW(orig, h, m, w, l) : DefWindowProcW(h, m, w, l);
 }
 
@@ -353,7 +414,7 @@ LRESULT CALLBACK GetMsgProc(int code, WPARAM wParam, LPARAM lParam)
         MSG* msg = (MSG*)lParam;
         if (msg->message == WM_CHAR && GetMessageExtraInfo() == (LPARAM)kOurInput)
             return CallNextHookEx(nullptr, code, wParam, lParam);  // our own replay
-        if (msg->message == WM_CHAR && !SearchEnabled() && InVisibleMenu(msg->hwnd))
+        if (msg->message == WM_CHAR && g_searchMode == SearchMode::Charm && InVisibleMenu(msg->hwnd))
         {
             const wchar_t ch = (wchar_t)msg->wParam;
             if (ch >= 0x20 && ch != 0x7F)
@@ -454,15 +515,20 @@ HWND MenuHwnd()
 bool InVisibleMenu(HWND h)
 {
     const HWND root = h ? GetAncestor(h, GA_ROOT) : nullptr;
-    return root && IsOurMenuHost(root) && IsWindowVisible(root);
+    if (!IsOurMenuHost(root) || !IsWindowVisible(root))
+        return false;
+    DWORD cloaked = 0;
+    return FAILED(DwmGetWindowAttribute(root, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) || !cloaked;
 }
 
 using DesktopHost_Create_t = HWND(RT_THISCALL*)(void* RT_EDX);
 using DesktopHost_Init_t = HRESULT(RT_THISCALL*)(void* RT_EDX);
 using DesktopHost_Acquire_t = HRESULT(RT_THISCALL*)(void* RT_EDX, const GUID*, void**);
+using DesktopHost_Position_t = HRESULT(RT_THISCALL*)(void* RT_EDX, const RECT*);
 DesktopHost_Create_t pOrigDHCreate = nullptr;
 DesktopHost_Init_t pOrigDHInit = nullptr;
 DesktopHost_Acquire_t pOrigDHAcquire = nullptr;
+DesktopHost_Position_t pOrigDHPosition = nullptr;
 
 HWND RT_THISCALL Hook_DHCreate(void* self RT_EDX)
 {
@@ -474,54 +540,105 @@ HWND RT_THISCALL Hook_DHCreate(void* self RT_EDX)
 }
 
 volatile LONG g_initAcquireCount = 0;
+std::atomic<bool> g_initializingSearch{false};
+std::atomic<bool> g_previewServiceFailed{false};
+bool g_nativePositionPending = false;  // accessed on the initializing tray thread
+RECT g_nativePosition = {};
 void EnsureSearchPanePatched(const wchar_t* who);
 void** g_paneVtPatchedRef();
 
+HRESULT RT_THISCALL Hook_DHPosition(void* self RT_EDX, const RECT* rect)
+{
+    if (g_searchMode == SearchMode::Native && g_searchArmed &&
+        GetCurrentThreadId() == g_searchTid)
+    {
+        // The Search STA can wait on the tray thread while it is building the pane.
+        g_nativePositionPending = rect != nullptr;
+        if (rect)
+            g_nativePosition = *rect;
+        return S_OK;
+    }
+    return pOrigDHPosition(self RT_EDX_ARG, rect);
+}
+
+HRESULT InitSearchPane(void* self, SearchMode mode)
+{
+    g_searchMode = mode;
+    if (mode == SearchMode::Preview)
+    {
+        EnsureSearchPanePatched(L"9785 menu search init");
+        if (!g_paneVtPatchedRef())
+            return E_NOINTERFACE;
+    }
+
+    g_previewServiceFailed = false;
+    g_nativePositionPending = false;
+    InterlockedExchange(&g_menuSearchInitStarted, 1);
+    InterlockedExchange(&g_initAcquireCount, 0);
+    g_searchTid = GetCurrentThreadId();
+    InterlockedExchange(&g_searchRecovered, 0);
+    RtlCaptureContext(&g_searchCtx);
+    if (g_searchRecovered)
+        return E_UNEXPECTED;
+
+    InterlockedExchange(&g_searchArmed, 1);
+    const HRESULT hr = pOrigDHInit(self RT_EDX_ARG);
+    InterlockedExchange(&g_searchArmed, 0);
+    if (hr != S_OK)
+        return FAILED(hr) ? hr : E_NOINTERFACE;
+    if (mode == SearchMode::Preview)
+        return g_previewServiceFailed || g_previewFailed ? E_FAIL : hr;
+
+    if (g_nativePositionPending)
+        pOrigDHPosition(self RT_EDX_ARG, &g_nativePosition);
+    if (g_nativeKeyboardHook)
+        UnhookWindowsHookEx(g_nativeKeyboardHook);
+    g_nativeKeyboardHook = SetWindowsHookExW(WH_KEYBOARD, NativeSearchKeyboard, nullptr, GetCurrentThreadId());
+    return g_nativeKeyboardHook ? hr : HRESULT_FROM_WIN32(GetLastError());
+}
+
 HRESULT RT_THISCALL Hook_DHInit(void* self RT_EDX)
 {
+    if (!pOrigDHInit || g_menuSearchDisabled || g_initializingSearch.exchange(true))
+        return S_OK;
     WaitSearchReady(L"_InitializeSearchPane");
-    if (SearchEnabled() && pOrigDHInit)
+
+    if (g_loaderFinished && g_customSearchDll && !g_previewFailed)
     {
-        // stock SearchPane crashes on the tray thread unless it hands out the {F695E830} stub
-        EnsureSearchPanePatched(L"menu search init");
-        if (!g_paneVtPatchedRef())
+        const HRESULT hr = InitSearchPane(self, SearchMode::Preview);
+        rt::Log(L"Search: 9785 menu pane initialization hr=0x%08X", (unsigned)hr);
+        if (SUCCEEDED(hr))
         {
-            rt::Log(L"CDesktopHost::_InitializeSearchPane: skipped - the SearchPane stub could not be "
-                    L"installed, the stock pane would crash (will retry on the next menu build) host=%p",
-                    self);
-            return S_OK;
+            g_initializingSearch = false;
+            return hr;
         }
-        rt::Log(L"CDesktopHost::_InitializeSearchPane: begin (search enabled) host=%p tid=%lu",
-                self, GetCurrentThreadId());
-        InterlockedExchange(&g_menuSearchInitStarted, 1);
-        HRESULT hr = S_OK;
-        g_searchTid = GetCurrentThreadId();
-        InterlockedExchange(&g_searchRecovered, 0);
-        RtlCaptureContext(&g_searchCtx);
-        if (!g_searchRecovered)
-        {
-            InterlockedExchange(&g_initAcquireCount, 0);
-            InterlockedExchange(&g_searchArmed, 1);
-            hr = pOrigDHInit(self RT_EDX_ARG);
-            InterlockedExchange(&g_searchArmed, 0);
-        }
-        rt::Log(L"CDesktopHost::_InitializeSearchPane: end hr=0x%08X recovered=%ld", hr,
-                g_searchRecovered);
-        // failing here would make _Create kill the menu, keep it and run without search
-        return SUCCEEDED(hr) ? hr : S_OK;
+        g_previewFailed = true;
     }
-    // x64 search hits a null asta host on the tray thread, fake success
-    rt::Log(L"CDesktopHost::_InitializeSearchPane: skipped (no 9785 search) host=%p", self);
+    if (g_nativeResources && pOrigDHPosition && !g_nativeFailed)
+    {
+        const HRESULT hr = InitSearchPane(self, SearchMode::Native);
+        rt::Log(L"Search: Windows 8.1 menu pane initialization hr=0x%08X", (unsigned)hr);
+        if (SUCCEEDED(hr))
+        {
+            g_initializingSearch = false;
+            return hr;
+        }
+        g_nativeFailed = true;
+    }
+    g_searchMode = SearchMode::Charm;
+    g_initializingSearch = false;
+    rt::Log(L"Search: using Search charm");
+    // A failed search initializer would otherwise tear down the Start menu.
     return S_OK;
 }
 
 HRESULT RT_THISCALL Hook_DHAcquire(void* self RT_EDX, const GUID* serviceId, void** service)
 {
-    WaitSearchReady(L"_AcquireSearchServices");
-    if (SearchEnabled() && pOrigDHAcquire)
+    const SearchMode mode = g_searchMode;
+    if (mode != SearchMode::Charm && pOrigDHAcquire)
     {
         // ShowView(3,1) runs a nested msg loop that reacquires the service and deadlocks, block that
-        if (g_searchArmed && GetCurrentThreadId() == g_searchTid &&
+        if (mode == SearchMode::Preview && g_searchArmed && GetCurrentThreadId() == g_searchTid &&
             InterlockedIncrement(&g_initAcquireCount) > 4)
         {
             if (service)
@@ -1039,6 +1156,7 @@ HRESULT CustomSearchFactory(void* hs, void** outFactory)
     else
     {
         InterlockedExchange(&s_facDead, 1);
+        g_previewFailed = true;
         hr = E_FAIL;
     }
     return hr;
@@ -1122,15 +1240,15 @@ TtsHandle_t g_ttsHandleOrig = nullptr;
 // 9785 menu view, always 3 so far. missed the put? use 3 anyway, view 0 = charm
 const LONG kStartMenuSearchView = 3;
 
-void RetargetView(TtsOptions* o, const wchar_t* what)
+bool RetargetView(TtsOptions* o, const wchar_t* what)
 {
-    if (o->view != 0)
-        return;
+    if (g_searchMode != SearchMode::Preview || !o || (o->view != 0 && o->view != kStartMenuSearchView))
+        return false;
     DWORD pid = 0;
     if (o->hwnd)
         GetWindowThreadProcessId(o->hwnd, &pid);
     if (pid != 0 && pid != GetCurrentProcessId())
-        return;  // not our process
+        return false;
     // menu is up if the window you typed in is in it or any menu window is visible
     const bool menuUp = InVisibleMenu(o->hwnd) || MenuHwnd() != nullptr;
     if (!menuUp)
@@ -1138,29 +1256,41 @@ void RetargetView(TtsOptions* o, const wchar_t* what)
         if (what[0] == L'B')  // once per search not per key
             rt::Log(L"TypeToSearch: %s view 0 kept - no Start menu on screen (hwnd=%p)", what,
                     o->hwnd);
-        return;
+        return false;
     }
+    if (o->view == kStartMenuSearchView)
+        return true;
     const LONG asked = g_ttsViewToActivate;
     const LONG want = asked > 0 ? asked : kStartMenuSearchView;
     o->view = (int)want;
     rt::Log(L"TypeToSearch: %s view 0 -> %ld (Start-menu search view%s)", what, want,
             asked > 0 ? L"" : L", default");
+    return want == kStartMenuSearchView;
+}
+
+void CheckPreviewActivation(bool menu, HRESULT hr)
+{
+    if (menu && FAILED(hr) && hr != E_ABORT && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED) &&
+        !g_previewFailed.exchange(true))
+    {
+        rt::Log(L"Search: 9785 activation failed (0x%08X); rebuilding the Start menu for fallback", (unsigned)hr);
+        rt::StartMenu_Rebuild();
+    }
 }
 
 #ifdef RTSHELL_X86
 HRESULT __stdcall Hook_TtsBegin2(void* self, TtsOptions* o)
 {
-    if (o)
-        RetargetView(o, L"Begin");
+    const bool menu = RetargetView(o, L"Begin");
     const HRESULT hr = g_ttsBegin2Orig(self, o);
 #else
 HRESULT __fastcall Hook_TtsBegin2(void* self, TtsOptions* o, void* r8, void* r9)
 {
-    if (o)
-        RetargetView(o, L"Begin");
+    const bool menu = RetargetView(o, L"Begin");
     const HRESULT hr = g_ttsBegin2Orig(self, o, r8, r9);
 #endif
     rt::Log(L"TypeToSearch: Begin -> hr=0x%08X", (unsigned)hr);
+    CheckPreviewActivation(menu, hr);
     return hr;
 }
 
@@ -1171,9 +1301,10 @@ HRESULT __stdcall Hook_TtsHandle(void* self, TtsOptions* o, void* r8, void* r9)
 HRESULT __fastcall Hook_TtsHandle(void* self, TtsOptions* o, void* r8, void* r9)
 #endif
 {
-    if (o)
-        RetargetView(o, L"HandleMessage");
-    return g_ttsHandleOrig(self, o, r8, r9);
+    const bool menu = RetargetView(o, L"HandleMessage");
+    const HRESULT hr = g_ttsHandleOrig(self, o, r8, r9);
+    CheckPreviewActivation(menu, hr);
+    return hr;
 }
 
 // fixed 9785 offsets (no pdb), checked against first bytes, -1 = reloc
@@ -2134,7 +2265,7 @@ StubObj g_stubObj = {g_stubVt};
 HRESULT STDMETHODCALLTYPE PaneQiHook(void* self, REFIID iid, void** out)
 {
     const HRESULT hr = g_paneOrigQi(self, iid, out);
-    if (FAILED(hr) && IsEqualGUID(iid, kIidF695))
+    if (FAILED(hr) && UsePreviewSearch() && IsEqualGUID(iid, kIidF695))
     {
         rt::Log(L"SearchPane QI(F695E830) failed 0x%08X -> returning stub", (unsigned)hr);
         *out = &g_stubObj;
@@ -2260,10 +2391,7 @@ void EnsureSearchPanePatched(const wchar_t* who)
 HRESULT WINAPI Hook_RoGetActivationFactory(void* hs, REFIID iid, void** f)
 {
     PCWSTR n = HStrRaw(hs);
-    const bool searchUi = IsSearchUiClass(n) && AllowSearchUiActivation(n, _ReturnAddress());
-    if (searchUi)
-        WaitSearchReady(L"RoGetActivationFactory(SearchUI.*)");
-    if (g_customSearchDll && searchUi)
+    if (UsePreviewSearch() && IsSearchUiClass(n) && AllowSearchUiActivation(n, _ReturnAddress()))
     {
         IUnknown* af = nullptr;
         HRESULT hr = CustomSearchFactory(hs, (void**)&af);
@@ -2280,7 +2408,7 @@ HRESULT WINAPI Hook_RoGetActivationFactory(void* hs, REFIID iid, void** f)
         return hr;  // never fall back to the stock unregistered one
     }
     const HRESULT hrF = pOrigRoGetActivationFactory(hs, iid, f);
-    if (SUCCEEDED(hrF) && f && *f && n && !g_paneVtPatched &&
+    if (SUCCEEDED(hrF) && f && *f && n && UsePreviewSearch() && !g_paneVtPatched &&
         _wcsicmp(n, L"Windows.ApplicationModel.Search.SearchPane") == 0 &&
         IsEqualGUID(iid, kIidPaneStatics))
         PatchSearchPaneObject(*f);
@@ -2290,10 +2418,7 @@ HRESULT WINAPI Hook_RoGetActivationFactory(void* hs, REFIID iid, void** f)
 HRESULT WINAPI Hook_RoActivateInstance(void* hs, void** inst)
 {
     PCWSTR n = HStrRaw(hs);
-    const bool searchUi = IsSearchUiClass(n) && AllowSearchUiActivation(n, _ReturnAddress());
-    if (searchUi)
-        WaitSearchReady(L"RoActivateInstance(SearchUI.*)");
-    if (g_customSearchDll && searchUi)
+    if (UsePreviewSearch() && IsSearchUiClass(n) && AllowSearchUiActivation(n, _ReturnAddress()))
     {
         void* af = nullptr;
         HRESULT hr = CustomSearchFactory(hs, &af);
@@ -2303,8 +2428,7 @@ HRESULT WINAPI Hook_RoActivateInstance(void* hs, void** inst)
             hr = ((ActInst_t*)(*(void***)af))[6](af, inst);  // IActivationFactory::ActivateInstance
         }
         rt::Log(L"RoActivateInstance('%s') -> custom DLL hr=0x%08X", n, hr);
-        if (SUCCEEDED(hr))
-            return hr;
+        return hr;
     }
     return pOrigRoActivateInstance(hs, inst);
 }
@@ -2332,14 +2456,12 @@ HRESULT CreateFromTwinUI(REFCLSID clsid, LPUNKNOWN outer, REFIID riid, LPVOID* p
     return hr;
 }
 
-// no stock CLSID_SearchServices while 9785 is there or loading
+// Leave the service slot empty until the first menu can select its backend.
 bool SearchServicesMustWait()
 {
-    if (g_customSearchDll)
-        return true;
-    if (g_searchReady && WaitForSingleObject(g_searchReady, 0) == WAIT_OBJECT_0)
-        return false;  // loader finished without 9785
-    return !rt::GetAssets().searchDll.empty();
+    return !g_menuSearchDisabled && !g_menuSearchInitStarted &&
+           (g_nativeResources || g_customSearchDll ||
+            (!g_loaderFinished && !rt::GetAssets().searchDll.empty()));
 }
 
 using CoCreateInstance_t = HRESULT(WINAPI*)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID*);
@@ -2358,9 +2480,7 @@ HRESULT WINAPI Hook_CoCreateInstance(REFCLSID clsid, LPUNKNOWN outer, DWORD ctx,
             *ppv = nullptr;
         return REGDB_E_CLASSNOTREG;
     }
-    if (searchSvc)
-        WaitSearchReady(L"CoCreateInstance(CLSID_SearchServices)");
-    if (g_customSearchDll && searchSvc)
+    if (UsePreviewSearch() && searchSvc)
     {
         using DllGetClassObject_t = HRESULT(WINAPI*)(REFCLSID, REFIID, LPVOID*);
         auto get = (DllGetClassObject_t)GetProcAddress(g_customSearchDll, "DllGetClassObject");
@@ -2372,8 +2492,16 @@ HRESULT WINAPI Hook_CoCreateInstance(REFCLSID clsid, LPUNKNOWN outer, DWORD ctx,
             factory->Release();
         }
         rt::Log(L"CoCreateInstance(CLSID_SearchServices): custom DLL hr=0x%08X", (unsigned)hrc);
-        if (SUCCEEDED(hrc))
-            return hrc;
+        if (SUCCEEDED(hrc) && (!factory || !ppv || !*ppv))
+            hrc = E_NOINTERFACE;
+        if (FAILED(hrc))
+        {
+            if (ppv)
+                *ppv = nullptr;
+            if (g_searchArmed)
+                g_previewServiceFailed = true;
+        }
+        return hrc;
     }
     HRESULT hr = pOrigCoCreateInstance(clsid, outer, ctx, riid, ppv);
     if (FAILED(hr) && IsEqualCLSID(clsid, kClsidGridControl))
@@ -2387,6 +2515,8 @@ HRESULT WINAPI Hook_CoCreateInstance(REFCLSID clsid, LPUNKNOWN outer, DWORD ctx,
 std::wstring g_searchPriRedirect;  // 9785 pri
 std::wstring g_langPriRedirect;  // language pri
 std::wstring g_mergePrivatePath;  // private merged resource cache
+std::wstring g_nativePriRoot;
+std::wstring g_nativeCache;
 volatile DWORD g_winTid = 0;
 volatile LONG g_winLeft = 0;
 volatile DWORD g_winUntil = 0;
@@ -2394,6 +2524,14 @@ volatile DWORD g_winUntil = 0;
 using CreateFileW_t = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD,
                                       HANDLE);
 CreateFileW_t pOrigCreateFileW = nullptr;
+using CreateFile2_t = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, DWORD, LPCREATEFILE2_EXTENDED_PARAMETERS);
+using GetFileAttributesW_t = DWORD(WINAPI*)(LPCWSTR);
+using GetFileAttributesExW_t = BOOL(WINAPI*)(LPCWSTR, GET_FILEEX_INFO_LEVELS, LPVOID);
+using FindFirstFileExW_t = HANDLE(WINAPI*)(LPCWSTR, FINDEX_INFO_LEVELS, LPVOID, FINDEX_SEARCH_OPS, LPVOID, DWORD);
+CreateFile2_t pOrigCreateFile2 = nullptr;
+GetFileAttributesW_t pOrigGetFileAttributesW = nullptr;
+GetFileAttributesExW_t pOrigGetFileAttributesExW = nullptr;
+FindFirstFileExW_t pOrigFindFirstFileExW = nullptr;
 
 std::wstring LowerW(const wchar_t* s, size_t n)
 {
@@ -2403,9 +2541,56 @@ std::wstring LowerW(const wchar_t* s, size_t n)
     return l;
 }
 
+std::wstring NativeSearchPath(LPCWSTR path, DWORD access = 0, bool cacheOnly = false)
+{
+    if (g_searchMode != SearchMode::Native || !path)
+        return {};
+    // MRT's premerged map contains offsets into the original language files.
+    // Give this component its own cache so MRT can merge the RT language files.
+    const std::wstring lower = LowerW(path, wcslen(path));
+    static const std::wstring hash = L"\\2788343120";
+    const auto cache = lower.find(hash);
+    if (cache != std::wstring::npos &&
+        (lower.size() == cache + hash.size() || lower[cache + hash.size()] == L'\\'))
+    {
+        const auto suffix = lower.substr(cache + hash.size());
+        if (lower.find(L"\\rescache\\_merged\\") < cache)
+            return g_nativeCache + L"machine" + suffix;
+        if (lower.find(L"\\pricache\\") < cache)
+            return g_nativeCache + L"user" + suffix;
+    }
+    if (cacheOnly)
+        return {};
+
+    static const std::wstring folder = L"\\systemresources\\windows.ui.search\\pris\\";
+    static const std::wstring prefix = L"windows.ui.search.";
+    const auto dir = lower.find(folder);
+    if (dir == std::wstring::npos || (access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA)))
+        return {};
+    const std::wstring file = lower.substr(dir + folder.size());
+    if (file.size() <= prefix.size() + 4 || file.compare(0, prefix.size(), prefix) != 0 ||
+        file.compare(file.size() - 4, 4, L".pri") != 0)
+        return {};
+    const std::wstring locale = file.substr(prefix.size(), file.size() - prefix.size() - 4);
+    if (locale.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789-_") != std::wstring::npos)
+        return {};
+    const std::wstring candidate = g_nativePriRoot + locale + L"\\Windows.UI.Search.pri";
+    const DWORD attributes = pOrigGetFileAttributesW ? pOrigGetFileAttributesW(candidate.c_str())
+                                                    : GetFileAttributesW(candidate.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY) ? candidate
+                                                                                               : std::wstring{};
+}
+
 HANDLE WINAPI Hook_CreateFileW(LPCWSTR name, DWORD acc, DWORD share, LPSECURITY_ATTRIBUTES sa,
                                DWORD disp, DWORD flags, HANDLE tmpl)
 {
+    if (g_searchMode == SearchMode::Native)
+    {
+        const std::wstring mapped = NativeSearchPath(name, acc);
+        return pOrigCreateFileW(mapped.empty() ? name : mapped.c_str(), acc, share, sa, disp, flags, tmpl);
+    }
+    if (g_searchMode != SearchMode::Preview && GetCurrentThreadId() != g_searchLoaderTid)
+        return pOrigCreateFileW(name, acc, share, sa, disp, flags, tmpl);
     if (name && g_winTid == GetCurrentThreadId() && g_winLeft > 0 &&
         (LONG)(g_winUntil - GetTickCount()) > 0 && !g_mergePrivatePath.empty())
     {
@@ -2464,12 +2649,69 @@ HANDLE WINAPI Hook_CreateFileW(LPCWSTR name, DWORD acc, DWORD share, LPSECURITY_
     return pOrigCreateFileW(name, acc, share, sa, disp, flags, tmpl);
 }
 
+HANDLE WINAPI Hook_CreateFile2(LPCWSTR path, DWORD access, DWORD share, DWORD disposition,
+                               LPCREATEFILE2_EXTENDED_PARAMETERS options)
+{
+    const std::wstring mapped = NativeSearchPath(path, access);
+    return pOrigCreateFile2(mapped.empty() ? path : mapped.c_str(), access, share, disposition, options);
+}
+
+DWORD WINAPI Hook_GetFileAttributesW(LPCWSTR path)
+{
+    const std::wstring mapped = NativeSearchPath(path);
+    return pOrigGetFileAttributesW(mapped.empty() ? path : mapped.c_str());
+}
+
+BOOL WINAPI Hook_GetFileAttributesExW(LPCWSTR path, GET_FILEEX_INFO_LEVELS level, LPVOID info)
+{
+    const std::wstring mapped = NativeSearchPath(path);
+    return pOrigGetFileAttributesExW(mapped.empty() ? path : mapped.c_str(), level, info);
+}
+
+HANDLE WINAPI Hook_FindFirstFileExW(LPCWSTR path, FINDEX_INFO_LEVELS level, LPVOID entry,
+                                    FINDEX_SEARCH_OPS search, LPVOID filter, DWORD flags)
+{
+    const std::wstring mapped = NativeSearchPath(path, 0, true);
+    return pOrigFindFirstFileExW(mapped.empty() ? path : mapped.c_str(), level, entry, search, filter, flags);
+}
+
+void InstallSearchFileHooks()
+{
+    const HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+    if (!kb)
+        return;
+    const bool createFile = rt::Hook((void*)GetProcAddress(kb, "CreateFileW"), (void*)Hook_CreateFileW,
+                                     (void**)&pOrigCreateFileW);
+#ifndef RTSHELL_X86
+    const auto& assets = rt::GetAssets();
+    if (!createFile || assets.searchLangPriRt.empty())
+        return;
+    g_nativePriRoot = assets.installDir + L"\\assets\\rt\\";
+    g_nativeCache = SearchTempDir() + L"native\\";
+    CreateDirectoryW(g_nativeCache.c_str(), nullptr);
+    const auto makeCache = [](const std::wstring& path) {
+        return CreateDirectoryW(path.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
+    };
+    if (!makeCache(g_nativeCache + L"machine") || !makeCache(g_nativeCache + L"user"))
+        return;
+    rt::Hook((void*)GetProcAddress(kb, "CreateFile2"), (void*)Hook_CreateFile2, (void**)&pOrigCreateFile2);
+    rt::Hook((void*)GetProcAddress(kb, "GetFileAttributesW"), (void*)Hook_GetFileAttributesW,
+             (void**)&pOrigGetFileAttributesW);
+    rt::Hook((void*)GetProcAddress(kb, "GetFileAttributesExW"), (void*)Hook_GetFileAttributesExW,
+             (void**)&pOrigGetFileAttributesExW);
+    rt::Hook((void*)GetProcAddress(kb, "FindFirstFileExW"), (void*)Hook_FindFirstFileExW,
+             (void**)&pOrigFindFirstFileExW);
+    g_nativeResources = true;
+#else
+    (void)createFile;
+#endif
+}
+
 void LoadCustomSearchDll()
 {
     const rt::Assets& a = rt::GetAssets();
     if (a.searchDll.empty())
     {
-        rt::Log(L"search: no build 9785 Windows.UI.Search.dll in the assets - charms fallback");
         g_searchWhy = L"no build 9785 Windows.UI.Search.dll in the installed assets";
         return;
     }
@@ -2492,23 +2734,15 @@ void LoadCustomSearchDll()
     g_mergePrivatePath = SearchTempDir() + L"merged_cache.pri";
     DeleteFileW(g_mergePrivatePath.c_str());
     DeleteFileW((g_mergePrivatePath + L".user").c_str());
-    if (!g_searchPriRedirect.empty())
-    {
-        HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
-        void* cf = kb ? (void*)GetProcAddress(kb, "CreateFileW") : nullptr;
-        if (!(cf && rt::Hook(cf, (void*)Hook_CreateFileW, (void**)&pOrigCreateFileW)))
-            g_searchPriRedirect.clear();
-    }
     rt::Log(L"search: pri='%s' lang pri='%s'", g_searchPriRedirect.c_str(),
             g_langPriRedirect.c_str());
 
     HMODULE h = LoadPatchedSearchDll(a.searchDll.c_str());
     if (!h)
         return;
-    if (!GetProcAddress(h, "DllGetClassObject"))
+    if (!GetProcAddress(h, "DllGetClassObject") || !GetProcAddress(h, "DllGetActivationFactory"))
     {
-        rt::Log(L"search: DllGetClassObject missing in the 9785 DLL");
-        g_searchWhy = L"DllGetClassObject is missing in the 9785 DLL";
+        g_searchWhy = L"the 9785 DLL is missing a COM or WinRT activation export";
         FreeLibrary(h);
         return;
     }
@@ -2525,11 +2759,12 @@ DWORD WINAPI SearchLoadThread(LPVOID)
     g_searchLoaderTid = GetCurrentThreadId();
     const DWORD t0 = GetTickCount();
     LoadCustomSearchDll();
-    rt::Log(L"Search: mode=%s (ready after %lu ms)",
-            SearchEnabled() ? L"build 9785 search" : L"charms fallback", GetTickCount() - t0);
-    if (!SearchEnabled())
-        rt::Log(L"Search: charms fallback because %s", g_searchWhy ? g_searchWhy : L"search is switched off (EnableSearch)");
-    SetEvent(g_searchReady);
+    rt::Log(L"Search: 9785 loader finished after %lu ms (%s)", GetTickCount() - t0,
+            g_customSearchDll ? L"DLL loaded" : (g_searchWhy ? g_searchWhy : L"DLL unavailable"));
+    g_searchLoaderTid = 0;
+    g_loaderFinished = true;
+    if (g_searchReady)
+        SetEvent(g_searchReady);
     return 0;
 }
 
@@ -2545,6 +2780,10 @@ void Feature_Search_EarlyHooks()
     if (s_done)
         return;
     s_done = true;
+    DWORD enabled = 1;
+    g_menuSearchDisabled = rt::RegReadDword(HKEY_CURRENT_USER, rt::kRTShellKey, L"EnableSearch", &enabled) && !enabled;
+    if (!g_menuSearchDisabled)
+        InstallSearchFileHooks();
     if (!g_searchReady)
         g_searchReady = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (HMODULE ole = LoadLibraryW(L"ole32.dll"))
@@ -2576,8 +2815,21 @@ bool Feature_Search_Init()
                (void**)&pOrigDHInit);
     HookTarget(explorer, patterns::kDesktopHost_AcquireSearchServices, (void*)Hook_DHAcquire,
                (void**)&pOrigDHAcquire);
+    if (g_nativeResources)
+    {
+        const sig::Target position = {"CDesktopHost::_SetSearchPanePosition", L"explorer.exe", nullptr};
+        if (!HookTarget(explorer, position, (void*)Hook_DHPosition, (void**)&pOrigDHPosition))
+            pOrigDHPosition = nullptr;
+    }
 
     g_up = true;
+    if (g_menuSearchDisabled)
+    {
+        g_loaderFinished = true;
+        if (g_searchReady)
+            SetEvent(g_searchReady);
+        return true;
+    }
     if (g_searchReady)
         g_searchLoadThread = CreateThread(nullptr, 0, SearchLoadThread, nullptr, 0, nullptr);
     if (!g_searchLoadThread)
@@ -2593,7 +2845,13 @@ void Feature_Search_Uninit()
         CloseHandle(g_searchLoadThread);
         g_searchLoadThread = nullptr;
     }
+    g_searchMode = SearchMode::Charm;
     RemoveBoxSubclass();
+    if (g_nativeKeyboardHook)
+    {
+        UnhookWindowsHookEx(g_nativeKeyboardHook);
+        g_nativeKeyboardHook = nullptr;
+    }
     if (g_getMsgHook)
     {
         UnhookWindowsHookEx(g_getMsgHook);
