@@ -1,4 +1,14 @@
 # <module> <pdb guid> <age> <name> <rva>, made with pdb_to_rvamap.py --emit
+# x64 Start button drop target and native search positioning from rtstart81 (explorer 18460)
+explorer.exe {1DEAE52F-DCC8-498F-84B7-14874B0930BB} 2 CPearl::DragEnter FCF40
+explorer.exe {1DEAE52F-DCC8-498F-84B7-14874B0930BB} 2 CPearl::Drop FCFF0
+explorer.exe {1DEAE52F-DCC8-498F-84B7-14874B0930BB} 2 DADHelper_DragEnter 97C50
+explorer.exe {1DEAE52F-DCC8-498F-84B7-14874B0930BB} 2 CDesktopHost::_SetSearchPanePosition 112C40
+# IDropTarget registered by CStartMenuGridPane::CreatePane on the DirectUI child of DesktopGrid
+twinui.dll {98FBBB27-6AB0-4214-85EB-17BF6A2E74F3} 2 DesktopGridDropTarget::DragEnter 4385B0
+twinui.dll {98FBBB27-6AB0-4214-85EB-17BF6A2E74F3} 2 DesktopGridDropTarget::DragOver 438770
+twinui.dll {98FBBB27-6AB0-4214-85EB-17BF6A2E74F3} 2 DesktopGridDropTarget::DragLeave 438690
+twinui.dll {98FBBB27-6AB0-4214-85EB-17BF6A2E74F3} 2 DesktopGridDropTarget::Drop 438800
 explorer.exe {1DEAE52F-DCC8-498F-84B7-14874B0930BB} 2 CPearl::DisplayStartMenu FCD14
 explorer.exe {1DEAE52F-DCC8-498F-84B7-14874B0930BB} 2 CPearl::Initialize 22620
 explorer.exe {1DEAE52F-DCC8-498F-84B7-14874B0930BB} 2 CPearl::CloseStartMenu FCC6C
