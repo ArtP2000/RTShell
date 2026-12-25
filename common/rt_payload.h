@@ -40,7 +40,7 @@ const rt::sig::RvaMap& Map();
 
 bool Feature_StartMenu_Init();  // menu + pearl/search wiring
 void Feature_Search_EarlyHooks();  // com/winrt activation hooks, must go first
-bool Feature_Search_Init();  // 9785 search
+bool Feature_Search_Init();  // 9785, native Windows 8.1 menu pane, or Search charm
 bool Feature_UserTile_Init();  // round avatars
 bool Feature_Notify_Init();  // start is back toast
 bool Feature_ColorSync_Init();  // aero color -> start bg
@@ -49,8 +49,11 @@ bool DefaultLayout_Pending();
 bool Feature_MenuStore_Init(HMODULE self, bool resetToDefault);  // menu's own tile store like rt
 bool Feature_TaskbarTab_Init();  // start menu tab in taskbar props
 bool Feature_TileInput_Init();  // rt press and hold on tiles
+bool Feature_TileDrop_Init();
 bool Feature_MenuVerbs_Init();  // pin to start/taskbar + shield in item menus
 void Feature_MenuVerbs_Remove();
+bool Feature_StartPin_Init();
+bool StartMenu_DragDropEnabled();
 
 // rebuild start button/menu if the taskbar was already up before we got in
 void StartMenu_RefreshIfTaskbarUp();
