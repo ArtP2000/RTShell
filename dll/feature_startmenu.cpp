@@ -2162,6 +2162,11 @@ bool g_up = false;
 
 namespace rt
 {
+bool StartMenu_DragDropEnabled()
+{
+    return StartOn() && StartOption(L"Start_EnableDragDrop");
+}
+
 bool Feature_StartMenu_Init()
 {
     if (g_up)
