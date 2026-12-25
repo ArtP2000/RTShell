@@ -5,8 +5,9 @@
 
 #include <windows.h>
 #include <commctrl.h>  // TaskDialogIndirect (comctl32 v6)
+#include <objbase.h>
 #include <shlwapi.h>
-#include <shlobj.h>
+#include <filesystem>
 #include <string>
 
 #pragma comment(lib, "shlwapi.lib")
@@ -81,20 +82,33 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
         return 0;
 
     wchar_t tmp[MAX_PATH] = {};
-    GetTempPathW(MAX_PATH, tmp);
-    std::wstring dest = std::wstring(tmp) + L"RTShell-payload";
-    SHCreateDirectoryExW(nullptr, dest.c_str(), nullptr);
+    const DWORD tmpLength = GetTempPathW(ARRAYSIZE(tmp), tmp);
+    GUID id;
+    wchar_t suffix[39] = {};
+    std::wstring dest;
+    if (tmpLength && tmpLength < ARRAYSIZE(tmp) && SUCCEEDED(CoCreateGuid(&id)) &&
+        StringFromGUID2(id, suffix, ARRAYSIZE(suffix)))
+        dest = std::wstring(tmp) + L"RTShell-payload-" + suffix;
+    if (dest.empty() || !CreateDirectoryW(dest.c_str(), nullptr))
+    {
+        MessageBoxW(nullptr, L"Could not create a temporary folder for the installer payload.",
+                    L"RTShell", MB_OK | MB_ICONERROR);
+        return 2;
+    }
 
-    if (!setup::PayloadUnpackTo(self, offset, dest))
+    const bool unpacked = setup::PayloadUnpackTo(self, offset, dest);
+    std::wstring log;
+    if (unpacked)
+        setup::InstallFrom(dest, dest, opts, &log);
+    std::error_code cleanup;
+    std::filesystem::remove_all(dest, cleanup);
+    if (!unpacked)
     {
         MessageBoxW(nullptr, L"Could not unpack the installer payload :(", L"RTShell",
                     MB_OK | MB_ICONERROR);
         return 2;
     }
 
-    // payload root = assets\ + the two bins
-    std::wstring log;
-    setup::InstallFrom(dest, dest, opts, &log);
     rt::LogShutdown();
     setup::FinishInstall(nullptr, log);
     return 0;
